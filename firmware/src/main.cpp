@@ -53,7 +53,10 @@ enum {
 // ------------------------------------------------------------------ display
 static uint8_t fb[WIDTH];
 static uint8_t brightness = 4;
-static const SPISettings spiCfg(8000000, MSBFIRST, SPI_MODE0);
+#ifndef MC_SPI_HZ
+#define MC_SPI_HZ 1000000UL
+#endif
+static const SPISettings spiCfg(MC_SPI_HZ, MSBFIRST, SPI_MODE0);
 
 static void maxWriteAll(uint8_t reg, uint8_t val) {
   SPI.beginTransaction(spiCfg);
@@ -254,6 +257,7 @@ void setup() {
   pinMode(MC_CS_PIN, OUTPUT);
   digitalWrite(MC_CS_PIN, HIGH);
   SPI.begin();
+  delay(50);  // let the MAX7219s finish their power-on reset
   maxInit();
   memset(fb, 0, sizeof(fb));
   show();
@@ -266,8 +270,8 @@ void loop() {
   feed(usbParser);
   unsigned long now = millis();
 
-  // MAX7219s can latch garbage on power glitches - re-init now and then
-  if (now - lastInitMs > 10000UL) {
+  // MAX7219s can latch garbage on power glitches or noisy wiring - re-init and redraw often
+  if (now - lastInitMs > 2000UL) {
     lastInitMs = now;
     maxInit();
     show();

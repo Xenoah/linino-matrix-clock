@@ -20,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from matrixclock import ntpcheck, protocol  # noqa: E402
+from matrixclock import netmon, ntpcheck, protocol, weather  # noqa: E402
 from matrixclock.app import ClockApp, load_config  # noqa: E402
 from matrixclock.transport import open_transport  # noqa: E402
 
@@ -71,8 +71,17 @@ def main():
         clock = lambda: t0 + (time.time() - real0) * args.speed  # noqa: E731
 
     app = ClockApp(t, cfg, clock)
-    if ncfg['enabled'] and cfg['port'] not in ('sim', 'null') and not args.fake_time:
+    live = cfg['port'] not in ('sim', 'null') and not args.fake_time
+    if live and ncfg['enabled']:
         ntpcheck.NtpMonitor(ncfg).start()
+    wcfg = weather.config_from(cfg)
+    if live and wcfg['enabled']:
+        app.weather = weather.Weather(wcfg)
+        app.weather.start()
+    mcfg = netmon.config_from(cfg)
+    if live and mcfg['enabled'] and os.name != 'nt':
+        app.netmon = netmon.NetMonitor(mcfg, on_change=app.net_changed)
+        app.netmon.start()
 
     def stop(*_):
         raise SystemExit(0)

@@ -104,6 +104,8 @@ class ClockApp(object):
         self.parser = protocol.ReplyParser()
         self.timers = Timers(cfg, clock)
         self.alerts = set()         # e.g. {'net'} -> status dot in the top-right corner
+        self.weather = None         # weather.Weather thread (optional)
+        self.netmon = None          # netmon.NetMonitor thread (optional)
         self.beep_slot = None
         self.lock = threading.Lock()
 
@@ -146,6 +148,22 @@ class ClockApp(object):
         if cmd == 'snooze':
             return self.command('snooze', {'minutes': int(words[0]) if words else 5})
         return self.command(cmd)
+
+    def net_changed(self, online, sample, downtime):
+        """NetMonitor callback: status dot + a one-time scroll."""
+        if online:
+            had = 'net' in self.alerts
+            self.alerts.discard('net')
+            if had:
+                self.message('NET OK' + (' (down %d min)' % max(1, int(downtime // 60)) if downtime else ''))
+        else:
+            self.alerts.add('net')
+            self.message('NET DOWN')
+
+    def weather_text(self, now):
+        from .weather import short_text
+        w = self.weather.current(now) if self.weather else None
+        return short_text(w) if w else None
 
     def message(self, text):
         """Queue a text to scroll once (thread-safe)."""
@@ -295,9 +313,15 @@ class ClockApp(object):
         d = self.cfg['date']
         minute_key = (lt.tm_yday, lt.tm_hour, lt.tm_min)
         busy = self.timers.mode or self.timers.ringing
-        if d['enabled'] and not busy and lt.tm_sec == d['at_second'] and self.last_date_minute != minute_key:
+        if not busy and lt.tm_sec == d['at_second'] and self.last_date_minute != minute_key:
             self.last_date_minute = minute_key
-            self.queue.append(time.strftime(d['format'], lt))
+            parts = [time.strftime(d['format'], lt)] if d['enabled'] else []
+            wt = self.weather_text(now)
+            if wt:
+                parts.append(wt)
+            if parts:
+                with self.lock:
+                    self.queue.append('  '.join(parts))
         mf = self.cfg.get('message_file')
         if mf and os.path.exists(mf):
             try:

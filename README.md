@@ -12,7 +12,8 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 - **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（イーズアウト、350ms）
 - **HH:MM:SS 全高表示**: 8 ドット高の数字で時・分・秒まで表示（時分は幅 4、秒は幅 3）。`clock.seconds` を `bar` / `dot` / `none` にすると HH:MM + 最下段の秒バー表示
 - **30fps 描画**: 変化したフレームだけ送信、1 秒ごとにキープアライブ
-- **日付スクロール**: 毎分 30 秒に日付を流す（書式は `strftime`）
+- **日付と天気のスクロール**: 毎分 30 秒に日付と天気を流す（例: `Sun 12/06  19°C Cloudy 21/12 30%` = 現在気温・天気・最高/最低・降水確率）。天気は Open-Meteo から 15 分ごとに取得
+- **ネットワーク監視**: 1 分ごとにルーター・インターネット（1.1.1.1 / 8.8.8.8）への ping、DNS、Wi-Fi 電波強度を記録。インターネットが 2 回続けて落ちたら右上のドットが点滅し `NET DOWN`、戻ったら `NET OK (down N min)` を流す
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
 - **タイマー / ポモドーロ / アラーム**: カウントダウン（`T 05:00`）、ポモドーロ（作業 W / 休憩 B を自動で切り替え）、曜日指定の毎日アラーム。鳴ると表示が反転点滅し、ブザー（任意）も鳴る
 - **起動時に IP 表示**
@@ -134,6 +135,9 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `brightness.day` / `night` | 6 / 0 | 0–15 |
 | `brightness.night_from` / `night_to` | 22:00 / 07:00 | 夜間 |
 | `brightness.ldr.enabled` | false | A0 の光センサーで自動調光（`dark`/`bright` は ADC 値） |
+| `weather.latitude` / `longitude` / `name` | 東京 | 天気を取る場所（Web 画面からも変更可） |
+| `weather.enabled` | true | 天気の取得と表示 |
+| `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
 | `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
 | `ntp_check.log` | `/tmp/matrix-clock/ntp.log` | 1 回 1 行の記録（RAM 上なので再起動で消える） |
@@ -216,7 +220,8 @@ python -m unittest discover -s linux/tests
 - [ ] Web 設定画面（スマホから表示内容・明るさ・メッセージ）
 - [x] 8 ドット高の大きい数字フォント（HH:MM:SS）
 - [ ] 表示レイアウトの追加（曜日・気温など）
-- [ ] 天気・気温（HTTPS が使えない旧 Python のため取得方法を検討）
+- [x] 天気・気温（Open-Meteo を HTTP で取得）
+- [x] ネットワーク監視
 - [x] タイマー・ポモドーロ・アラーム（ブザー対応）
 - [ ] NTP 未同期時の表示
 

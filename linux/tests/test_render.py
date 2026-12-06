@@ -35,7 +35,7 @@ def layout(app):
 
 class FontTest(unittest.TestCase):
     def test_complete_ascii(self):
-        self.assertEqual(len(FONT), 95)
+        self.assertEqual(len(FONT), 96)                     # printable ASCII + degree sign
         for ch, g in FONT.items():
             self.assertEqual(len(g), 5, ch)
             for col in g:

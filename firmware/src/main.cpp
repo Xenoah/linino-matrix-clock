@@ -632,7 +632,13 @@ static volatile uint16_t aHead = 0, aTail = 0;
 static volatile uint8_t aActive = 0;   // samples have been arriving (for the underrun count)
 static volatile uint16_t underruns = 0;
 static volatile uint16_t d6Hi = 0, d6N = 0;   // D6 read back in the sample interrupt (wiring check)
-static uint8_t d6Duty = 255;                   // % of samples D6 was high in the last second
+static uint8_t d6Duty = 255;                   // % of samples D6 was high in the last second (255 = idle)
+// The 46.9 kHz carrier can beat with a class-D amp and whine, so D6 is let go
+// (high impedance) after 100 ms of silence. The filter capacitor keeps the
+// node at the mid level, so starting and stopping makes no pop.
+static volatile uint8_t pwmOn = 0;
+static volatile uint16_t idleSamples = 0;
+#define IDLE_OFF 1103                          // samples of silence before the carrier stops
 static volatile uint16_t toneInc = 0, toneLeft = 0, toneEnv = 0, toneStep = 0;
 static volatile uint8_t toneVol = 0;
 static volatile uint16_t buzzInc = 0;  // piezo on MC_BUZZER_PIN, square wave made in the same interrupt
@@ -684,13 +690,15 @@ static inline void pwmOut(uint16_t v) {
 
 ISR(TIMER3_COMPA_vect) {
   static uint16_t tonePh = 0, buzzPh = 0;
-  if (d6N < 60000) { d6N++; if (PIND & _BV(7)) d6Hi++; }
+  if (pwmOn && d6N < 60000) { d6N++; if (PIND & _BV(7)) d6Hi++; }
   uint16_t out = 512;
   uint16_t t = aTail;
+  bool sound = true;
   if (t != aHead) {
     out = pgm_read_word(&ULAW10[aring[t]]);
     aTail = t + 1 == ABUF ? 0 : t + 1;
   } else {
+    sound = toneLeft;
     if (aActive) { underruns++; aActive = 0; }
     if (toneLeft) {
       tonePh += toneInc;
@@ -701,6 +709,19 @@ ISR(TIMER3_COMPA_vect) {
     }
   }
   pwmOut(out);
+  if (sound) {
+    idleSamples = 0;
+    if (!pwmOn) {                      // carrier on: OC4D drives D6 again
+      pwmOn = 1;
+      TCCR4C = _BV(COM4D1) | _BV(PWM4D);
+      DDRD |= _BV(7);
+    }
+  } else if (pwmOn && ++idleSamples > IDLE_OFF) {
+    pwmOn = 0;                         // carrier off, D6 high impedance
+    TCCR4C = _BV(PWM4D);
+    DDRD &= ~_BV(7);
+    PORTD &= ~_BV(7);
+  }
   if (buzzLeft) {
     uint16_t before = buzzPh;
     buzzPh += buzzInc;
@@ -710,14 +731,15 @@ ISR(TIMER3_COMPA_vect) {
 }
 
 static void audioBegin() {
-  pinMode(6, OUTPUT);                  // OC4D
+  DDRD &= ~_BV(7);                     // D6 (OC4D) stays high impedance until there is sound
+  PORTD &= ~_BV(7);
   PLLFRQ = (PLLFRQ & ~(_BV(PLLTM1) | _BV(PLLTM0))) | _BV(PLLTM0);   // Timer4 clock = PLL 48 MHz
   TCCR4A = 0;
   TCCR4B = 0;
   TCCR4D = 0;                          // fast PWM
   TC4H = 3; OCR4C = 0xFF;              // TOP 1023 -> 46.9 kHz carrier
   pwmOut(512);
-  TCCR4C = _BV(COM4D1) | _BV(PWM4D);
+  TCCR4C = _BV(PWM4D);                 // OC4D connected only while playing (see pwmOn)
   TCCR4B = _BV(CS40);
   pinMode(MC_BUZZER_PIN, OUTPUT);
   digitalWrite(MC_BUZZER_PIN, LOW);

@@ -631,6 +631,8 @@ static uint8_t aring[ABUF];
 static volatile uint16_t aHead = 0, aTail = 0;
 static volatile uint8_t aActive = 0;   // samples have been arriving (for the underrun count)
 static volatile uint16_t underruns = 0;
+static volatile uint16_t d6Hi = 0, d6N = 0;   // D6 read back in the sample interrupt (wiring check)
+static uint8_t d6Duty = 255;                   // % of samples D6 was high in the last second
 static volatile uint16_t toneInc = 0, toneLeft = 0, toneEnv = 0, toneStep = 0;
 static volatile uint8_t toneVol = 0;
 static volatile uint16_t buzzInc = 0;  // piezo on MC_BUZZER_PIN, square wave made in the same interrupt
@@ -682,6 +684,7 @@ static inline void pwmOut(uint16_t v) {
 
 ISR(TIMER3_COMPA_vect) {
   static uint16_t tonePh = 0, buzzPh = 0;
+  if (d6N < 60000) { d6N++; if (PIND & _BV(7)) d6Hi++; }
   uint16_t out = 512;
   uint16_t t = aTail;
   if (t != aHead) {
@@ -800,12 +803,12 @@ static void sendStatus(Stream *io) {
   uint16_t sf = stackFree();
   uint16_t ldr = analogRead(MC_LDR_PIN);
   uint32_t up = millis() / 1000;
-  uint8_t p[23] = {FW_VERSION, MC_MODULES, (uint8_t)ldr, (uint8_t)(ldr >> 8),
+  uint8_t p[24] = {FW_VERSION, MC_MODULES, (uint8_t)ldr, (uint8_t)(ldr >> 8),
                    (uint8_t)framesRx, (uint8_t)(framesRx >> 8), (uint8_t)(framesRx >> 16), (uint8_t)(framesRx >> 24),
                    (uint8_t)crcErrors, (uint8_t)(crcErrors >> 8), (uint8_t)up, (uint8_t)(up >> 8),
                    (uint8_t)fps, (uint8_t)(fps >> 8), gray, (uint8_t)renderUs, (uint8_t)(renderUs >> 8),
                    (uint8_t)underruns, (uint8_t)(underruns >> 8), (uint8_t)audioDrops, (uint8_t)(audioDrops >> 8),
-                   (uint8_t)sf, (uint8_t)(sf >> 8)};
+                   (uint8_t)sf, (uint8_t)(sf >> 8), d6Duty};
   uint8_t crc = crc8(crc8(0, CMD_STATUS), sizeof(p));
   io->write(0xA5); io->write(0x5A); io->write(CMD_STATUS); io->write((uint8_t)sizeof(p));
   for (uint8_t i = 0; i < sizeof(p); i++) { io->write(p[i]); crc = crc8(crc, p[i]); }
@@ -1017,5 +1020,10 @@ void loop() {
     renderPeak = 0;
     frames = 0;
     fpsT = now;
+    cli();
+    uint16_t hi = d6Hi, n = d6N;
+    d6Hi = d6N = 0;
+    sei();
+    d6Duty = n ? (uint32_t)hi * 100 / n : 255;
   }
 }

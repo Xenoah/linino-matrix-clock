@@ -1,2 +1,2 @@
 """Linino Matrix Clock - Linux-side renderer (Python 2.7 / 3 compatible)."""
-__version__ = '0.12.0'
+__version__ = '0.12.1'

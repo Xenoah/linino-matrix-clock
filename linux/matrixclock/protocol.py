@@ -173,4 +173,5 @@ def parse_status(payload):
         'underruns': p[17] | p[18] << 8 if len(p) >= 21 else None,   # speaker buffer ran dry
         'audio_drops': p[19] | p[20] << 8 if len(p) >= 21 else None,  # sound packet did not fit
         'ram_free': p[21] | p[22] << 8 if len(p) >= 23 else None,     # stack never reached this much RAM
+        'd6_duty': p[23] if len(p) >= 24 else None,                   # % of the last second the speaker pin read high
     }

@@ -148,6 +148,20 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
     <label>スクロール速度</label><input type="number" data-set="scroll_speed" min="5" max="80"></div>
   <div class="row"><label><input type="checkbox" data-set="date.enabled"> 毎分 30 秒に日付</label>
     <input data-set="date.format" style="width:110px" title="strftime 書式"></div>
+  <h3>画面の切り替え</h3>
+  <div class="row"><select data-set="transition.style">
+      <option value="random">ランダム（毎回ちがう効果）</option>
+      <option value="gravity">落下（列が落ちて、次が降ってくる）</option>
+      <option value="crt">ブラウン管（線に潰れて開く）</option>
+      <option value="scan">スキャン（光る線が走る）</option>
+      <option value="dissolve">ディゾルブ（ドットが入れ替わる）</option>
+      <option value="curtain">カーテン（閉じて開く）</option>
+      <option value="push_left">横スライド</option>
+      <option value="slide_up">上へスライド</option>
+      <option value="slide_down">下へスライド</option>
+      <option value="none">なし</option></select>
+    <input type="number" data-set="transition.ms" min="100" max="3000" step="100"> <label>ms</label>
+    <button id="trTry">試す</button></div>
   <h3>明るさ（0–15）</h3>
   <div class="row"><label>昼</label><input type="number" data-set="brightness.day" min="0" max="15">
     <label>夜</label><input type="number" data-set="brightness.night" min="0" max="15">
@@ -376,6 +390,11 @@ function collect(prefix) {
 $('manOn').onchange = function () {
   $('manVal').disabled = !this.checked;
   api('/api/settings', { 'brightness.manual': this.checked ? +$('manVal').value : null }).then(fillSettings).catch(fail);
+};
+$('trTry').onclick = function () {
+  var c = collect(null), go = function () { return api('/api/msg', { text: 'LININO' }); };
+  (Object.keys(c).length ? api('/api/settings', c).then(fillSettings).then(go) : go())
+    .then(function () { toast('パネルを見てください（保存済み）'); }).catch(fail);
 };
 $('manVal').oninput = function () { $('manShow').textContent = this.value; };
 $('manVal').onchange = function () { api('/api/settings', { 'brightness.manual': +this.value }).then(fillSettings).catch(fail); };

@@ -36,6 +36,7 @@ except ImportError:  # Python 3
 from . import __version__, ntpcheck
 from .compat import to_text
 from .timers import parse_hm
+from .transitions import NAMES as EFFECT_NAMES
 
 DEFAULTS = {'enabled': True, 'port': 8080, 'token': ''}
 GEOCODE_URL = 'http://geocoding-api.open-meteo.com/v1/search'
@@ -112,6 +113,8 @@ SETTINGS = {
     'brightness.night_to': _hm,
     'brightness.manual': _manual,
     'brightness.ldr.enabled': _bool,
+    'transition.style': _choice('random', 'none', *EFFECT_NAMES),
+    'transition.ms': _int(100, 3000),
     'buzzer.enabled': _bool,
     'buzzer.hz': _int(100, 8000),
     'weather.enabled': _bool,

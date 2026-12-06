@@ -10,6 +10,7 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 ## 特長
 
 - **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（イーズアウト、350ms）
+- **画面切り替えエフェクト**: 時計・日付/天気・メッセージ・タイマー・アラームが切り替わるたびに 8 種類から毎回ちがう効果で切り替え（落下 / ブラウン管 / スキャン / ディゾルブ / カーテン / 横・上・下スライド）。Web 画面で固定・長さ変更も可
 - **HH:MM:SS 全高表示**: 8 ドット高の数字で時・分・秒まで表示（時分は幅 4、秒は幅 3）。`clock.seconds` を `bar` / `dot` / `none` にすると HH:MM + 最下段の秒バー表示
 - **30fps 描画**: 変化したフレームだけ送信、1 秒ごとにキープアライブ
 - **日付と天気のスクロール**: 毎分 30 秒に日付と天気を流す（例: `Sun 12/06  19°C Cloudy 21/12 30%` = 現在気温・天気・最高/最低・降水確率）。天気は Open-Meteo から 15 分ごとに取得
@@ -142,6 +143,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `weather.enabled` | true | 天気の取得と表示 |
 | `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
 | `web.port` / `token` | 8080 / なし | Web 画面と API |
+| `transition.style` / `ms` | `random` / 600 | 画面切り替えの効果（`random` / `none` / `gravity` / `crt` / `scan` / `dissolve` / `curtain` / `push_left` / `slide_up` / `slide_down`）と長さ |
 | `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
 | `ntp_check.log` | `/tmp/matrix-clock/ntp.log` | 1 回 1 行の記録（RAM 上なので再起動で消える） |

@@ -14,6 +14,7 @@ from .canvas import Canvas
 from .compat import ascii_only
 from .font import BIG3, BIG4, BIG_COLON, FONT
 from .timers import Timers
+from . import transitions
 
 DEFAULTS = {
     'port': '/dev/ttyATH0',
@@ -48,6 +49,7 @@ DEFAULTS = {
     'alarms': [],                    # [{"time": "07:30", "days": ["mon", ...], "enabled": true, "label": "ALARM"}]
     'ring': {'alarm': 60, 'timer': 20, 'pomodoro': 4},   # seconds the display flashes
     'buzzer': {'enabled': False, 'hz': 2000},           # piezo on the MCU (MC_BUZZER_PIN, D5)
+    'transition': {'style': 'random', 'ms': 600},      # random | none | gravity | crt | scan | ...
 }
 
 
@@ -110,6 +112,11 @@ class ClockApp(object):
         self.netmon = None          # netmon.NetMonitor thread (optional)
         self.beep_slot = None
         self.lock = threading.Lock()
+        self.screen = None          # id of the screen on the panel ('clock', 'timer', 'scroll:..', 'ring:..')
+        self.shown = bytearray(self.w)   # what the panel showed last frame (transition source)
+        self.trans = None           # {'name', 'from', 'start', 'ms'}
+        self.last_effect = None
+        transitions.warm_up()
 
     def command(self, cmd, args=None):
         """Run a control command (from the web API or the command file). Returns a result dict."""
@@ -289,24 +296,53 @@ class ClockApp(object):
         if self.alerts and (now - int(now)) < 0.5:
             cv.blit_column(self.w - 1, 0x03, 0)     # blinking dot, top-right
 
-    def render(self, now):
+    def compose(self, now):
+        """Draw the screen that should be up now into self.canvas; return its id."""
         cv = self.canvas
         cv.clear()
-        if self.timers.ringing:
+        r = self.timers.ringing
+        if r:
             self.render_ring(now, cv)
-            return cv
+            return 'ring:%r' % r['start']
         with self.lock:
             if self.scroll is None and self.queue:
                 text = self.queue.pop(0)
                 self.scroll = (text, now, Canvas.text_width(text))
-        if self.scroll is not None and self.render_scroll(now, cv):
-            return cv
+        if self.scroll is not None:
+            sid = 'scroll:%r' % self.scroll[1]
+            if self.render_scroll(now, cv):
+                return sid
         cv.clear()
         if self.timers.mode:
             self.render_timer(now, cv)
+            sid = 'timer'
         else:
             self.render_clock(now, cv)
+            sid = 'clock'
         self.render_alerts(now, cv)
+        return sid
+
+    def render(self, now):
+        sid = self.compose(now)
+        cv = self.canvas
+        if sid != self.screen:
+            t = self.cfg.get('transition') or {}
+            name = transitions.pick(t.get('style', 'random'), self.last_effect)
+            if name:
+                self.trans = {'name': name, 'from': bytearray(self.shown), 'start': now,
+                              'ms': max(100, int(t.get('ms', 600)))}
+                self.last_effect = name
+            else:
+                self.trans = None
+            self.screen = sid
+        tr = self.trans
+        if tr:
+            p = (now - tr['start']) * 1000.0 / tr['ms']
+            if p >= 1.0 or p < 0:
+                self.trans = None
+            else:
+                cv.buf[:] = bytearray(transitions.apply(tr['name'], tr['from'], cv.buf, p))
+        self.shown[:] = cv.buf
         return cv
 
     # ------------------------------------------------------------ scheduling

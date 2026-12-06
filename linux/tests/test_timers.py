@@ -29,6 +29,7 @@ class Clock(object):
 def make_app(t, **over):
     cfg = load_config(None)
     cfg['show_ip_on_boot'] = False
+    cfg['transition'] = {'style': 'none', 'ms': 600}
     cfg['message_file'] = cfg['command_file'] = None
     cfg.update(over)
     clk = Clock(t)

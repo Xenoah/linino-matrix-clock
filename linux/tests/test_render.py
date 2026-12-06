@@ -21,6 +21,7 @@ def at(s):
 def make_app(seconds='bar', **over):
     cfg = load_config(None)
     cfg['show_ip_on_boot'] = False
+    cfg['transition'] = {'style': 'none', 'ms': 600}
     cfg['message_file'] = None
     cfg['clock']['seconds'] = seconds
     for k, v in over.items():

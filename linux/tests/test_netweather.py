@@ -88,6 +88,7 @@ class NetMonitorTest(unittest.TestCase):
     def test_clock_shows_alert(self):
         cfg = load_config(None)
         cfg['show_ip_on_boot'] = False
+        cfg['transition'] = {'style': 'none', 'ms': 600}
         app = ClockApp(NullTransport(), cfg, lambda: 0.0)
         app.net_changed(False, {}, None)
         self.assertIn('net', app.alerts)
@@ -130,6 +131,7 @@ class WeatherTest(unittest.TestCase):
     def test_weather_follows_date_scroll(self):
         cfg = load_config(None)
         cfg['show_ip_on_boot'] = False
+        cfg['transition'] = {'style': 'none', 'ms': 600}
         cfg['message_file'] = cfg['command_file'] = None
         t = time.mktime(time.strptime('2026-12-06 12:34:30', '%Y-%m-%d %H:%M:%S'))
         app = ClockApp(NullTransport(), cfg, lambda: t)

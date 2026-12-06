@@ -26,6 +26,7 @@ def make(dirpath):
         json.dump({'port': '/dev/ttyATH0', 'clock': {'seconds': 'digits'}}, f)
     cfg = load_config(cfg_path)
     cfg['show_ip_on_boot'] = False
+    cfg['transition'] = {'style': 'none', 'ms': 600}
     cfg['message_file'] = cfg['command_file'] = None
     app = ClockApp(NullTransport(), cfg, lambda: 1000.0)
     ntp = {'state': os.path.join(dirpath, 'ntp.json'), 'interval': 600}

@@ -1,0 +1,28 @@
+{
+  "port": "/dev/ttyATH0",
+  "baud": 230400,
+  "width": 32,
+  "fps": 30,
+  "clock": {
+    "hour24": true,
+    "leading_zero": true,
+    "colon": "blink",
+    "seconds": "bar",
+    "roll_ms": 350
+  },
+  "date": {
+    "enabled": true,
+    "at_second": 30,
+    "format": "%a %m/%d"
+  },
+  "scroll_speed": 28,
+  "show_ip_on_boot": true,
+  "message_file": "/tmp/matrix-clock.msg",
+  "brightness": {
+    "day": 6,
+    "night": 0,
+    "night_from": "22:00",
+    "night_to": "07:00",
+    "ldr": {"enabled": false, "dark": 80, "bright": 700}
+  }
+}

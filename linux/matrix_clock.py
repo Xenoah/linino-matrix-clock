@@ -1,0 +1,75 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Linino Matrix Clock daemon.
+
+  python matrix_clock.py                      # on the Linino: /dev/ttyATH0 (config: /etc/matrix-clock.json)
+  python matrix_clock.py --port COM19         # from a PC through the board's USB port
+  python matrix_clock.py --port sim           # terminal simulator, no hardware
+  python matrix_clock.py --port sim --fake-time "2026-12-06 11:59:50"
+  python matrix_clock.py --port /dev/ttyATH0 --test 0    # show the module-order test pattern
+"""
+from __future__ import absolute_import, print_function
+import argparse
+import os
+import signal
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from matrixclock import protocol  # noqa: E402
+from matrixclock.app import ClockApp, load_config  # noqa: E402
+from matrixclock.transport import open_transport  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Linino Matrix Clock')
+    ap.add_argument('--config', default='/etc/matrix-clock.json')
+    ap.add_argument('--port', help="serial device, 'sim' or 'null'")
+    ap.add_argument('--baud', type=int)
+    ap.add_argument('--fps', type=int)
+    ap.add_argument('--duration', type=float, help='run for N seconds then exit')
+    ap.add_argument('--fake-time', help='start the clock at "YYYY-MM-DD HH:MM:SS" (simulation)')
+    ap.add_argument('--speed', type=float, default=1.0, help='fake-time speed multiplier')
+    ap.add_argument('--test', type=int, help='send a test pattern (0=module order, 1=all on, 2=checker) and exit')
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    for key in ('port', 'baud', 'fps'):
+        if getattr(args, key):
+            cfg[key] = getattr(args, key)
+    if cfg['port'] == 'sim':
+        cfg['show_ip_on_boot'] = False
+
+    t = open_transport(cfg['port'], cfg['baud'], cfg['width'])
+    if args.test is not None:
+        t.write(protocol.test(args.test))
+        t.close()
+        return
+
+    clock = time.time
+    if args.fake_time:
+        t0 = time.mktime(time.strptime(args.fake_time, '%Y-%m-%d %H:%M:%S'))
+        real0 = time.time()
+        clock = lambda: t0 + (time.time() - real0) * args.speed  # noqa: E731
+
+    app = ClockApp(t, cfg, clock)
+
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        app.run(args.duration)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        # hand over to the MCU's fallback clock with a fresh time sync
+        try:
+            lt = time.localtime(clock())
+            t.write(protocol.time_sync(lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec))
+        except Exception:
+            pass
+        t.close()
+
+
+if __name__ == '__main__':
+    main()

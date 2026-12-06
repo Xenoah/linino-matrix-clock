@@ -1,0 +1,165 @@
+# Linino Matrix Clock
+
+Linino ONE と MAX7219 8x32 LED マトリクスで作る高性能 LED マトリクス時計。
+
+Linux 側（AR9331 / OpenWrt）が毎フレームを描画し、MCU（ATmega32u4）が MAX7219 をハードウェア SPI で高速に駆動する二層構成。
+Linux の計算力（NTP 時刻・フォント・アニメーション・設定）と MCU のリアルタイム性を両方使う。
+
+> **ステータス: 開発初期（v0.1）。** ファームのビルド、Linux 側のテスト（PC の Python 3 / 実機の Python 2.7）、シミュレータでの表示確認まで済み。
+> **MAX7219 実機での表示はまだ未確認**（配線・向きの調整が必要になる可能性あり）。
+
+## 特長
+
+- **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（イーズアウト、350ms）
+- **秒バー**: 最下段 1 行に秒の進みを滑らかに表示（bar / dot / none）
+- **30fps 描画**: 変化したフレームだけ送信、1 秒ごとにキープアライブ
+- **日付スクロール**: 毎分 30 秒に日付を流す（書式は `strftime`）
+- **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
+- **起動時に IP 表示**
+- **明るさ制御**: 昼夜スケジュール、または A0 の光センサー（CdS）で自動調光
+- **フォールバック時計**: Linux 側が止まっても MCU が最後の時刻同期から時計を表示し続ける（3 秒で切替）
+- **PC から直接駆動**: MCU は USB シリアルでも同じプロトコルを受けるので、Linux なしでも PC から表示できる
+- **ターミナルシミュレータ**: ハードウェアなしで表示を確認できる
+
+## 構成
+
+```mermaid
+flowchart LR
+  subgraph AR9331["AR9331 (Linux / OpenWrt)"]
+    D["matrix_clock.py<br/>描画・スケジュール・明るさ<br/>30fps"]
+  end
+  subgraph MCU["ATmega32u4"]
+    F["firmware<br/>パケット受信・MAX7219 駆動<br/>フォールバック時計"]
+  end
+  M["MAX7219 x4<br/>8x32 LED"]
+  PC["PC (開発用)"]
+  D -- "/dev/ttyATH0 ⇔ Serial1<br/>230400 baud" --> F
+  PC -. "USB CDC (同じプロトコル)" .-> F
+  F -- "HW SPI 8MHz" --> M
+  L["CdS (A0, 任意)"] --> F
+```
+
+lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作するのに数 ms かかるため、MAX7219 のフレーム転送には向かない。
+このプロジェクトでは MCU に専用ファームを書き、Linux とは UART でフレーム単位にやり取りする。
+
+| 項目 | 値 |
+|---|---|
+| フレーム | 32 バイト（1 列 1 バイト、bit0 = 最上段） |
+| 1 フレームの転送 | 37 バイト ≈ 1.6ms @230400 baud |
+| Linux 側の描画能力 | 実機（AR9331, Python 2.7）で約 98 フレーム/秒 → 30fps で CPU 約 30% |
+| MCU ファーム | Flash 7.2KB / 28KB、RAM 466B / 2.5KB |
+
+## ハードウェア
+
+- Linino ONE
+- MAX7219 8x32 ドットマトリクス（8x8 x 4 連結、FC-16 タイプ）
+- （任意）CdS + 10kΩ の分圧で A0 へ
+
+| MAX7219 | Linino ONE |
+|---|---|
+| VCC | 5V |
+| GND | GND |
+| DIN | MOSI |
+| CS (LOAD) | D10 |
+| CLK | SCK |
+
+8x32 を最大輝度で全点灯すると 1A 近く流れることがある。USB 給電では明るさを抑える（既定は昼 6 / 夜 0）。
+
+## セットアップ
+
+> [!WARNING]
+> MCU に専用ファームを書くと、標準の lininoIO（Linux から GPIO/ADC/PWM を使う仕組み）は消える。
+> 元に戻すには lininoIO ファームを書き戻す（[Xenoah/linino-one](https://github.com/Xenoah/linino-one) の `restore_original.py` など）。
+
+### 1. MCU ファーム
+
+```
+cd firmware
+pio run -t upload
+```
+
+PlatformIO のボードは `one`（Linino One）。`platformio.ini` の `build_flags` でモジュール数・CS ピン・向きを変えられる。
+
+### 2. Linux 側（SSH で本体へ）
+
+```
+sh linux/install.sh          # ssh ホスト名の既定は "linino"
+```
+
+`/usr/lib/matrix-clock/` に配置し、`/etc/init.d/matrix-clock` で自動起動する。設定は `/etc/matrix-clock.json`。
+標準の `mcuio` サービス（と `linino-cc` があればそれも）を停止・無効化する。戻すときは `sh linux/uninstall.sh`。
+
+### 3. 向きの確認
+
+モジュールの並びや上下左右が合わないときはテストパターンを出す:
+
+```
+ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_clock.py --test 0'
+```
+
+左から `1 2 3 4` と表示され、左端に左向きの矢印が出れば正しい。ずれていたら `firmware/platformio.ini` の次を調整して書き直す。
+
+| フラグ | 意味 |
+|---|---|
+| `MC_DIN_ON_RIGHT` | 1 = DIN 側のモジュールが右端 |
+| `MC_DIG_ROWS` | 1 = MAX7219 の digit レジスタが行（0 なら列） |
+| `MC_REV_COLS` | 各モジュール内で左右反転 |
+| `MC_REV_ROWS` | 各モジュール内で上下反転 |
+
+## 設定（`/etc/matrix-clock.json`）
+
+`linux/matrix-clock.json` が既定値。主な項目:
+
+| キー | 既定 | 説明 |
+|---|---|---|
+| `fps` | 30 | 描画レート |
+| `clock.hour24` / `leading_zero` | true / true | 24 時間表記・先頭 0 |
+| `clock.colon` | `blink` | `blink` / `on` |
+| `clock.seconds` | `bar` | 最下段の秒表示 `bar` / `dot` / `none` |
+| `clock.roll_ms` | 350 | 数字のローリング時間（0 で無効） |
+| `date.enabled` / `at_second` / `format` | true / 30 / `%a %m/%d` | 日付スクロール |
+| `scroll_speed` | 28 | スクロール速度（px/秒） |
+| `brightness.day` / `night` | 6 / 0 | 0–15 |
+| `brightness.night_from` / `night_to` | 22:00 / 07:00 | 夜間 |
+| `brightness.ldr.enabled` | false | A0 の光センサーで自動調光（`dark`/`bright` は ADC 値） |
+
+## 開発
+
+```
+# ターミナルシミュレータ（ハードウェア不要）
+python linux/matrix_clock.py --port sim --config none
+python linux/matrix_clock.py --port sim --config none --fake-time "2026-12-06 23:59:55"
+
+# PC から USB 経由で表示（MCU に firmware を書いた状態。Windows なら COMx）
+python linux/matrix_clock.py --port COM19 --config none
+
+# テスト（Python 2.7 / 3）
+python -m unittest discover -s linux/tests
+```
+
+## プロトコル
+
+`A5 5A <cmd> <len> <payload...> <crc8>`（CRC-8, 多項式 0x07, 初期値 0。対象は cmd・len・payload）
+
+| cmd | 方向 | payload | 内容 |
+|---|---|---|---|
+| `0x01` FRAME | → MCU | 32 バイト | フレーム表示 |
+| `0x02` BRIGHT | → MCU | 1 バイト（0–15） | 明るさ |
+| `0x03` TIME | → MCU | uint32 LE（0 時からの秒） | フォールバック時計用の時刻同期 |
+| `0x04` PING | → MCU | なし | `STATUS` を返す |
+| `0x05` TEST | → MCU | 1 バイト（0=並び確認, 1=全点灯, 2=市松） | テストパターン |
+| `0x06` POWER | → MCU | 1 バイト（0/1） | 表示 OFF/ON |
+| `0x84` STATUS | ← MCU | 12 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit） |
+
+## ロードマップ
+
+- [ ] MAX7219 実機での表示確認と向きの既定値調整
+- [ ] Web 設定画面（スマホから表示内容・明るさ・メッセージ）
+- [ ] 8 ドット高の大きい数字フォント、表示レイアウトの追加
+- [ ] 天気・気温（HTTPS が使えない旧 Python のため取得方法を検討）
+- [ ] アラーム（ブザーを PWM ピンへ）
+- [ ] NTP 未同期時の表示
+
+## ライセンス
+
+[MIT](LICENSE)

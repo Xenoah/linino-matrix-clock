@@ -1,0 +1,2 @@
+# deployed to Linux (OpenWrt) - keep LF on Windows checkouts too
+* text=auto eol=lf

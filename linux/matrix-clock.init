@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# Linino Matrix Clock: renders frames on Linux and streams them to the MCU over /dev/ttyATH0
+START=99
+STOP=10
+PID=/var/run/matrix-clock.pid
+
+start() {
+	# enable the AR9331 <-> ATmega32u4 UART path (the stock mcuio script does the same)
+	[ -e /sys/class/gpio/gpio22/value ] && echo 1 > /sys/class/gpio/gpio22/value
+	start-stop-daemon -S -b -m -p $PID -x /usr/bin/python -- -u /usr/lib/matrix-clock/matrix_clock.py --config /etc/matrix-clock.json
+}
+
+stop() {
+	# SIGTERM -> the daemon sends a final time sync so the MCU's fallback clock takes over
+	start-stop-daemon -K -p $PID -s TERM
+	rm -f $PID
+}

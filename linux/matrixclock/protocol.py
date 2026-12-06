@@ -76,11 +76,13 @@ def gray(levels, width):
     return packet(CMD_GRAY, out)
 
 
-def fx(gray_on=True, fade_in=40, fade_out=160, slot_us=1000):
-    """Engine settings: grayscale planes on/off, per-pixel fade times (ms for 0 -> full), plane slot."""
+def fx(gray_on=True, fade_in=40, fade_out=160, slot_us=1000, subpixel_scroll=False):
+    """Engine settings: grayscale planes on/off, per-pixel fade times (ms for 0 -> full), plane slot,
+    sub-pixel (blended) scrolling. Fades never apply to scrolling text."""
     clip = lambda v, lo, hi: max(lo, min(hi, int(v)))  # noqa: E731
-    return packet(CMD_FX, struct.pack('<BHHH', 1 if gray_on else 0, clip(fade_in, 0, 5000),
-                                      clip(fade_out, 0, 5000), clip(slot_us, 600, 4000)))
+    return packet(CMD_FX, struct.pack('<BHHHB', 1 if gray_on else 0, clip(fade_in, 0, 5000),
+                                      clip(fade_out, 0, 5000), clip(slot_us, 600, 4000),
+                                      1 if subpixel_scroll else 0))
 
 
 def trans(effect, ms, rows=0xFF, cols=None, width=32):

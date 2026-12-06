@@ -62,7 +62,7 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(struct.unpack('<hH', pl[:4]), (28 * 16, 128))
         self.assertEqual(len(pl), 4 + P.SCROLL_MAX)
         (cmd, pl), = P.ReplyParser().feed(P.fx(True, 40, 160, 1000))
-        self.assertEqual(struct.unpack('<BHHH', pl), (1, 40, 160, 1000))
+        self.assertEqual(struct.unpack('<BHHHB', pl), (1, 40, 160, 1000, 0))
         lv = [0] * 256
         lv[8 * 3 + 1] = 15                            # x = 3, y = 1
         (cmd, pl), = P.ReplyParser().feed(P.gray(lv, 32))
@@ -155,7 +155,7 @@ class EngineAppTest(unittest.TestCase):
         app.tick()
         pk = packets(app)
         fx = [pl for c, pl in pk if c == P.CMD_FX]
-        self.assertEqual(struct.unpack('<BHHH', fx[0])[:3], (0, 0, 0))
+        self.assertEqual(struct.unpack('<BHHHB', fx[0]), (0, 0, 0, 1000, 0))
         self.assertNotIn(P.CMD_TRANS, [c for c, _ in pk])
 
     def test_stale_status_falls_back(self):

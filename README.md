@@ -12,7 +12,7 @@ Linux の計算力（NTP 時刻・フォント・天気・設定・Web）と MCU
 - **MCU 描画エンジン（ファーム v3）**: MCU が約 140fps で描画する
   - **8 段階の明るさ（擬似グレースケール）**: 1:2:4 の時間で 3 枚のビットプレーンを切り替え、中間の明るさを出す
   - **フェードと残光**: 1 ドットずつ「ふわっと点いて、余韻を残して消える」（コロンの点滅もやわらかく）
-  - **サブピクセル移動**: 切り替えやスクロールが 1 ドット未満の単位でなめらかに動く
+  - **サブピクセル移動**: 切り替えが 1 ドット未満の単位でなめらかに動く。スクロールは MCU の時計で 1 ドットずつ、残光なしでくっきり（補間は設定でオン）
   - **Linux の負担減**: Linux は内容が変わったときだけ送る（ループ 10fps、CPU 約 18% → 約 9%）
 - **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（350ms、変わった桁だけ MCU が動かす）
 - **画面切り替えエフェクト**: 時計・日付/天気・メッセージ・タイマー・アラームが切り替わるたびに 9 種類から毎回ちがう効果で切り替え（フェード / 落下 / ブラウン管 / スキャン / ディゾルブ / カーテン / 横・上・下スライド）。Web 画面で固定・長さ変更も可
@@ -146,6 +146,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `engine.mode` | `auto` | `auto` = ファーム v3 以降なら MCU が描画、`off` = Linux が 2 値で描画 |
 | `engine.gray` | true | 8 段階の明るさ（false で 2 値。フェードやサブピクセル移動もカクっとした見た目になる） |
 | `engine.fade_in` / `fade_out` | 40 / 160 | ドットが点く / 消えるまでの時間（ms、0 で即時）。消える方を長くすると残光になる |
+| `engine.scroll_subpixel` | false | スクロールを 1 ドット未満の単位で補間する（なめらかだが文字がにじむ）。スクロール中の文字には残光をかけない |
 | `engine.slot_us` | 1000 | ビットプレーンの基準時間（µs、600–4000）。1 周期はこの 7 倍 |
 | `engine.linux_fps` | 10 | エンジン使用中の Linux のループ回数 |
 | `clock.hour24` / `leading_zero` | true / true | 24 時間表記・先頭 0 |
@@ -278,7 +279,7 @@ python -m unittest discover -s linux/tests
 | `0x06` POWER | → MCU | 1 バイト（0/1） | 表示 OFF/ON |
 | `0x07` BUZZ | → MCU | uint16 LE 周波数 Hz（0 で停止）, uint16 LE 長さ ms | ブザー（`MC_BUZZER_PIN`、既定 D5） |
 | `0x08` GRAY | → MCU | 128 バイト（1 ドット 4 bit、列 x は 4x〜4x+3 バイト、下位 4 bit が偶数行） | 16 段階の静止画（v3） |
-| `0x09` FX | → MCU | uint8 階調 on/off, uint16 点灯 ms, uint16 消灯 ms, uint16 基準 µs | エンジン設定（v3） |
+| `0x09` FX | → MCU | uint8 階調 on/off, uint16 点灯 ms, uint16 消灯 ms, uint16 基準 µs, uint8 フラグ（bit0 = サブピクセルスクロール） | エンジン設定（v3） |
 | `0x0A` TRANS | → MCU | uint8 効果, uint16 ms, uint8 行マスク, [4 バイト 列マスク] | 今の表示から次に届く内容へ切り替える（v3）。効果: 1 fade, 2 slide_up, 3 slide_down, 4 push_left, 5 dissolve, 6 scan, 7 gravity, 8 crt, 9 curtain |
 | `0x0B` SCROLL | → MCU | int16 速度（px/秒 × 16）, uint16 位置（1/256 px）, 最大 64 列 | 画面の列 x に窓の列 x + 位置 + 速度 × 経過時間 を表示（v3） |
 | `0x84` STATUS | ← MCU | 17 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit）, 描画 fps, 階調 on/off, 直近 1 秒で最も遅いフレームの描画時間 µs |

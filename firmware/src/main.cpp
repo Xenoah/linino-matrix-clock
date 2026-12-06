@@ -69,7 +69,8 @@ enum {
   CMD_POWER = 0x06,   // 1 byte 0=off 1=on
   CMD_BUZZ = 0x07,    // uint16 LE frequency Hz (0 = silence), uint16 LE duration ms
   CMD_GRAY = 0x08,    // NPIX/2 bytes: 4 bits per pixel, column x -> bytes 4x..4x+3, low nibble = even row
-  CMD_FX = 0x09,      // u8 grayscale on, u16 fade-in ms, u16 fade-out ms, u16 base slot us
+  CMD_FX = 0x09,      // u8 grayscale on, u16 fade-in ms, u16 fade-out ms, u16 base slot us,
+                      //   u8 flags (bit0 = sub-pixel scrolling)
   CMD_TRANS = 0x0A,   // u8 effect, u16 ms, u8 row mask, [MC_MODULES bytes column mask]
                       //   animate from what is on the panel now to the content that follows
   CMD_SCROLL = 0x0B,  // i16 speed (px/s * 16), u16 offset (1/256 px), up to SCROLL_MAX columns
@@ -242,6 +243,7 @@ static uint8_t scrFrac = 0;         // ... and the sub-pixel part
 
 static bool gray = true;
 static uint16_t riseMs = 40, fallMs = 160;
+static bool scrSub = false;         // sub-pixel (blended) scrolling; off = crisp whole-pixel steps
 
 static uint8_t fxId = FX_NONE;
 static uint16_t fxMs = 0;
@@ -483,8 +485,13 @@ static void renderFrame(unsigned long now) {
     unsigned long el = now - scrT0;
     if (el > 30000UL) el = 30000UL;
     int32_t pos = scrOffset + (int32_t)scrSpeed * (int32_t)el * 2 / 125;   // speed/16 px/s -> 1/256 px
-    scrBase = pos >> 8;
-    scrFrac = pos & 255;
+    if (scrSub) {
+      scrBase = pos >> 8;
+      scrFrac = pos & 255;
+    } else {                        // snap to whole pixels (still on the MCU's own clock)
+      scrBase = (pos + 128) >> 8;
+      scrFrac = 0;
+    }
   }
   if (fxId != FX_NONE) {
     unsigned long el = now - fxT0;
@@ -494,6 +501,7 @@ static void renderFrame(unsigned long now) {
   uint16_t up = riseMs ? 255UL * dt / riseMs : 255, down = fallMs ? 255UL * dt / fallMs : 255;
   if (!up) up = 1;
   if (!down) down = 1;
+  if (scrolling && fxId == FX_NONE) up = down = 255;   // no afterglow on moving text: it smears
 
   uint8_t (*pl)[8][MC_MODULES] = planes[front ^ 1];
   memset(pl, 0, sizeof(planes[0]));
@@ -689,6 +697,7 @@ static void handle(Parser &p) {
           slotTicks = us;
           SREG = sreg;
         }
+        scrSub = p.len >= 8 && (b[7] & 1);
       }
       break;
     case CMD_BRIGHT:

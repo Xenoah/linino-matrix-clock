@@ -120,6 +120,7 @@ SETTINGS = {
     'engine.fade_in': _int(0, 2000),
     'engine.fade_out': _int(0, 2000),
     'engine.slot_us': _int(600, 4000),
+    'engine.scroll_subpixel': _bool,
     'buzzer.enabled': _bool,
     'buzzer.hz': _int(100, 8000),
     'weather.enabled': _bool,

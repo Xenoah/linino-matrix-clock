@@ -62,6 +62,7 @@ DEFAULTS = {
         'fade_in': 40,               # ms for a pixel to light fully
         'fade_out': 160,             # ms for a pixel to go dark (afterglow)
         'slot_us': 1000,             # bit-plane base slot; one cycle = 7 slots
+        'scroll_subpixel': False,    # blend scrolling text between pixels (softer, but blurrier)
         'linux_fps': 10,             # Linux loop rate while the MCU animates
     },
 }
@@ -490,9 +491,10 @@ class ClockApp(object):
         """Engine settings, re-sent every minute in case the MCU was reset."""
         e = self.cfg['engine']
         if self.engine_on():
-            key = (bool(e['gray']), int(e['fade_in']), int(e['fade_out']), int(e['slot_us']))
+            key = (bool(e['gray']), int(e['fade_in']), int(e['fade_out']), int(e['slot_us']),
+                   bool(e.get('scroll_subpixel')))
         else:                                         # classic look: no grayscale, no fades
-            key = (False, 0, 0, int(e['slot_us']))
+            key = (False, 0, 0, int(e['slot_us']), False)
         if key == self.fx_sent and now - self.fx_time < 60:
             return b''
         self.fx_sent, self.fx_time = key, now

@@ -33,11 +33,13 @@ flowchart LR
   end
   M["MAX7219 x4<br/>8x32 LED"]
   PC["PC (開発用)"]
-  D -- "/dev/ttyATH0 ⇔ Serial1<br/>230400 baud" --> F
+  D -- "/dev/ttyATH0 ⇔ Serial1<br/>約 250000 baud" --> F
   PC -. "USB CDC (同じプロトコル)" .-> F
   F -- "HW SPI 8MHz" --> M
   L["CdS (A0, 任意)"] --> F
 ```
+
+MCU 側の Serial1 は 250000 baud（lininoIO と同じ）。Linux 側は `/dev/ttyATH0` を 230400 で開くが、このボードのカーネルでは実際に約 250000 で動く（標準の `mcuio` も同じ組み合わせ）。
 
 lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作するのに数 ms かかるため、MAX7219 のフレーム転送には向かない。
 このプロジェクトでは MCU に専用ファームを書き、Linux とは UART でフレーム単位にやり取りする。
@@ -45,7 +47,7 @@ lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作
 | 項目 | 値 |
 |---|---|
 | フレーム | 32 バイト（1 列 1 バイト、bit0 = 最上段） |
-| 1 フレームの転送 | 37 バイト ≈ 1.6ms @230400 baud |
+| 1 フレームの転送 | 37 バイト ≈ 1.5ms @250000 baud |
 | Linux 側の描画能力 | 実機（AR9331, Python 2.7）で約 98 フレーム/秒 → 30fps で CPU 約 30% |
 | MCU ファーム | Flash 7.2KB / 28KB、RAM 466B / 2.5KB |
 

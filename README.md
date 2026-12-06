@@ -20,6 +20,7 @@ Linux の計算力（NTP 時刻・フォント・天気・設定・Web）と MCU
 - **日付と天気のスクロール**: 毎分 30 秒に日付と天気を流す（例: `Sun 12/06  19°C Cloudy 21/12 30%` = 現在気温・天気・最高/最低・降水確率）。天気は Open-Meteo から 15 分ごとに取得
 - **ネットワーク監視**: 1 分ごとにルーター・インターネット（1.1.1.1 / 8.8.8.8）への ping、DNS、Wi-Fi 電波強度を記録。インターネットが 2 回続けて落ちたら右上のドットが点滅し `NET DOWN`、戻ったら `NET OK (down N min)` を流す
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
+- **時報**: 59 分 57・58・59 秒に「ピッ」、00 秒ちょうどに「ポーン」（NICT に合わせた時計で数 ms 以内）。ブザーがなくても秒の数字の点滅と光の線で知らせる。夜は音だけ止める・30 分にも鳴らすも設定できる
 - **タイマー / ポモドーロ / アラーム**: カウントダウン（`T 05:00`）、ポモドーロ（作業 W / 休憩 B を自動で切り替え）、曜日指定の毎日アラーム。鳴ると表示が反転点滅し、ブザー（任意）も鳴る
 - **Web 画面（スマホ対応）**: `http://linino.local:8080/` でパネルのライブ表示、メッセージ送信、タイマー・ポモドーロ・アラーム、表示・明るさ・ブザー・天気の設定、時刻のずれとネットワークのグラフ
 - **通知 API**: `curl "http://linino.local:8080/api/msg?text=BUILD%20OK"` でパネルに流せる（CI・Home Assistant などから）
@@ -162,6 +163,9 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `weather.enabled` | true | 天気の取得と表示 |
 | `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
 | `web.port` / `token` | 8080 / なし | Web 画面と API |
+| `chime.enabled` / `sound` | true / `pips` | 時報。`pips` = ピッ・ピッ・ピッ・ポーン（440Hz × 3 + 880Hz 1 秒）、`single` = ポーンだけ、`none` = 音なし（音はブザー有効時のみ） |
+| `chime.visual` / `half_hour` | true / false | 光で知らせる（ピッで秒が点滅、正時に光の線）/ 30 分にも短く鳴らす |
+| `chime.quiet_from` / `quiet_to` | 22:00 / 07:00 | 音を鳴らさない時間（光はそのまま） |
 | `transition.style` / `ms` | `random` / 600 | 画面切り替えの効果（`random` / `none` / `fade` / `gravity` / `crt` / `scan` / `dissolve` / `curtain` / `push_left` / `slide_up` / `slide_down`）と長さ |
 | `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
@@ -183,7 +187,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `GET /api/frame` | 今の表示（32 バイトの 16 進） |
 | `GET /api/ntp` / `GET /api/net` | 記録（グラフ用） |
 | `GET /api/settings` / `POST /api/settings` | 設定の取得 / 変更（`{"clock.seconds": "bar"}` のような平らなキー） |
-| `POST /api/cmd` | `{"cmd": "timer", "args": {"seconds": 300}}`（`pomodoro` / `pause` / `resume` / `cancel` / `dismiss` / `snooze` / `beep` / `msg`） |
+| `POST /api/cmd` | `{"cmd": "timer", "args": {"seconds": 300}}`（`pomodoro` / `pause` / `resume` / `cancel` / `dismiss` / `snooze` / `beep` / `chime` / `msg`） |
 | `GET /api/msg?text=...` | 文字列を流す（POST で `{"text": ...}` も可） |
 | `GET /api/geocode?q=...` | 地名検索（天気の場所選び用、Open-Meteo） |
 
@@ -206,6 +210,7 @@ ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --cmd "pomodoro 25 5"' 
 | `pause` / `resume` / `cancel` | 一時停止 / 再開 / 中止 |
 | `dismiss` / `snooze [分]` | 鳴っているのを止める / スヌーズ |
 | `beep` | ブザーのテスト |
+| `chime` | 時報を今すぐ流す（テスト） |
 | `msg <文字列>` | 文字列を 1 回スクロール |
 
 アラームは設定ファイルの `alarms`（例: `[{"time": "07:30", "days": ["mon","tue","wed","thu","fri"], "label": "WAKE UP"}]`）か Web 画面で設定する。

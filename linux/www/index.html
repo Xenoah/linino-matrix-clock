@@ -186,6 +186,15 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
   <div class="row"><label><input type="checkbox" data-set="buzzer.enabled"> 有効</label>
     <input type="number" data-set="buzzer.hz" min="100" max="8000" step="100"> <label>Hz</label>
     <button data-cmd="beep">テスト</button></div>
+  <h3>時報</h3>
+  <div class="row"><label><input type="checkbox" data-set="chime.enabled"> 毎正時</label>
+    <select data-set="chime.sound"><option value="pips">ピッ・ピッ・ピッ・ポーン</option>
+      <option value="single">ポーンだけ</option><option value="none">音なし</option></select>
+    <label><input type="checkbox" data-set="chime.visual"> 光で知らせる</label>
+    <label><input type="checkbox" data-set="chime.half_hour"> 30 分にも</label></div>
+  <div class="row"><label>音を鳴らさない時間</label><input type="time" data-set="chime.quiet_from"> <label>〜</label><input type="time" data-set="chime.quiet_to">
+    <button data-cmd="chime">今鳴らす</button></div>
+  <div class="muted">59 分 57・58・59 秒に短い音、00 秒ちょうどに長い音（NICT に合わせた時計で数 ms 以内）。光は秒の数字が点滅し、正時に光の線が流れます。音はブザーが有効なときだけ鳴ります。</div>
   <div class="row"><button class="primary" id="setSave">保存</button><span class="muted" id="setNote"></span></div>
 </section>
 
@@ -339,7 +348,8 @@ Array.prototype.forEach.call(document.querySelectorAll('[data-timer]'), function
   b.onclick = function () { cmd('timer', { seconds: +b.dataset.timer }); };
 });
 Array.prototype.forEach.call(document.querySelectorAll('[data-cmd]'), function (b) {
-  b.onclick = function () { cmd(b.dataset.cmd).then(function () { if (b.dataset.cmd === 'beep') toast('鳴らしました（ブザーが無効だと鳴りません）'); }); };
+  b.onclick = function () { cmd(b.dataset.cmd).then(function () { if (b.dataset.cmd === 'beep') toast('鳴らしました（ブザーが無効だと鳴りません）');
+    if (b.dataset.cmd === 'chime') toast('時報を流しています（3 秒後にポーン）'); }); };
 });
 $('tmStart').onclick = function () {
   var s = (+$('tmMin').value || 0) * 60 + (+$('tmSec').value || 0);

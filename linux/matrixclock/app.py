@@ -15,7 +15,7 @@ import struct
 import threading
 import time
 
-from . import protocol
+from . import chime, protocol
 from .canvas import Canvas
 from .compat import ascii_only
 from .font import BIG3, BIG4, BIG_COLON, FONT
@@ -55,6 +55,7 @@ DEFAULTS = {
     'alarms': [],                    # [{"time": "07:30", "days": ["mon", ...], "enabled": true, "label": "ALARM"}]
     'ring': {'alarm': 60, 'timer': 20, 'pomodoro': 4},   # seconds the display flashes
     'buzzer': {'enabled': False, 'hz': 2000},           # piezo on the MCU (MC_BUZZER_PIN, D5)
+    'chime': dict(chime.DEFAULTS),   # hourly time signal (時報), see chime.py
     'transition': {'style': 'random', 'ms': 600},      # random | none | fade | gravity | crt | scan | ...
     'engine': {                      # MCU rendering engine (firmware v3+)
         'mode': 'auto',              # auto = use it when the firmware has it, off = Linux animates (1-bit)
@@ -138,6 +139,9 @@ class ClockApp(object):
         self.fx_sent = None
         self.fx_time = 0
         self.engine_was = False
+        self.chime_events = []      # [(time, 'pip' | 'hour' | 'half')], sorted
+        self.chime_second = None    # last whole second checked for the time signal
+        self.flash_until = 0        # seconds blink (time-signal pip) until this time
         transitions.warm_up()
 
     def command(self, cmd, args=None):
@@ -154,6 +158,8 @@ class ClockApp(object):
             getattr(tm, cmd)()
         elif cmd == 'snooze':
             tm.snooze(int(a.get('minutes', 5)))
+        elif cmd == 'chime':                     # play the time signal now (test)
+            self.chime_events = chime.sequence(self.now())
         elif cmd == 'beep':
             bz = self.cfg['buzzer']
             self.t.write(protocol.buzz(a.get('hz', bz['hz']), a.get('ms', 300)))
@@ -163,7 +169,7 @@ class ClockApp(object):
 
     def text_command(self, line):
         """'timer 300 TEA' | 'pomodoro 25 5' | 'pause' | 'resume' | 'cancel' | 'dismiss' |
-        'snooze 5' | 'beep' | 'msg HELLO'"""
+        'snooze 5' | 'beep' | 'chime' | 'msg HELLO'"""
         parts = line.strip().split(None, 1)
         if not parts:
             return None
@@ -276,6 +282,13 @@ class ClockApp(object):
             cv.hline(0, int(sec * self.w / 60.0), 7)
         elif c['seconds'] == 'dot':
             cv.set(int(sec * self.w / 60.0) % self.w, 7)
+        if now < self.flash_until:                    # time-signal pip: blink the seconds
+            if self.hms():
+                for x in range(xs[4][0], xs[5][0] + 3):
+                    cv.buf[x] ^= 0xFF
+            else:
+                for x in range(self.w):
+                    cv.buf[x] ^= 0x80
 
     def render_scroll(self, now, cv):
         text, start, width = self.scroll
@@ -373,7 +386,7 @@ class ClockApp(object):
                 else:
                     self.trans = {'name': name, 'from': bytearray(self.shown), 'start': now, 'ms': ms}
             self.screen = sid
-        elif engine and self.roll_req and not self.pending_fx:
+        elif engine and self.roll_req and not self.pending_fx and now >= self.flash_until:
             cols, rows = self.roll_req
             self.pending_fx = ('slide_up', self.cfg['clock']['roll_ms'], rows, cols)
         tr = self.trans
@@ -424,6 +437,43 @@ class ClockApp(object):
                     self.text_command(line)
                 except (ValueError, IndexError, KeyError):
                     pass
+
+    def chime_tick(self, now):
+        """Queue the time signal at hh:59:57 and play events that are due. Returns packets."""
+        sec = int(now)
+        if sec != self.chime_second:
+            self.chime_second = sec
+            self.chime_events.extend(chime.due(time.localtime(sec), sec, self.cfg['chime']))
+        out = b''
+        while self.chime_events and self.chime_events[0][0] <= now:
+            t, kind = self.chime_events.pop(0)
+            if now - t < 0.5:                         # skip anything we were too late for
+                out += self.chime_fire(kind, now)
+        return out
+
+    def chime_fire(self, kind, now):
+        ch, bz = self.cfg['chime'], self.cfg['buzzer']
+        quiet = chime.in_window(time.localtime(now), ch['quiet_from'], ch['quiet_to'])
+        sound = ch['sound'] != 'none' and bz['enabled'] and not quiet and not self.timers.ringing
+        out = b''
+        if kind == 'pip':
+            if sound and ch['sound'] == 'pips':
+                out += protocol.buzz(*chime.PIP)
+            if ch['visual']:
+                self.flash_until = now + 0.15
+        else:
+            if sound:
+                out += protocol.buzz(*(chime.HOUR if kind == 'hour' else chime.HALF))
+            if ch['visual']:
+                self.flourish(now, 'scan', 900 if kind == 'hour' else 600)
+        return out
+
+    def flourish(self, now, name, ms):
+        """Run a transition from what is shown into the same screen (a light sweeping across)."""
+        if self.engine_on():
+            self.pending_fx = (name, ms, 0xFF, None)
+        else:
+            self.trans = {'name': name, 'from': bytearray(self.shown), 'start': now, 'ms': ms}
 
     def target_brightness(self, now):
         b = self.cfg['brightness']
@@ -520,8 +570,8 @@ class ClockApp(object):
             self.screen = None                        # and bring the screen in with a transition
         self.timers.update(now)
         self.schedule(now)
+        out = self.chime_tick(now)
         frame = self.render(now).to_bytes()
-        out = b''
         r = self.timers.ringing
         bz = self.cfg['buzzer']
         if r and bz['enabled']:

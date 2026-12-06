@@ -9,6 +9,8 @@
   python matrix_clock.py --port /dev/ttyATH0 --test 0    # show the module-order test pattern
   python matrix_clock.py --ntp-check          # measure the clock against NICT once and record it
   python matrix_clock.py --ntp-report         # statistics of the recorded NTP checks
+  python matrix_clock.py --cmd "timer 300"    # control the running daemon (timer / pomodoro / pause /
+                                              #   resume / cancel / dismiss / snooze N / beep / msg TEXT)
 """
 from __future__ import absolute_import, print_function
 import argparse
@@ -35,9 +37,14 @@ def main():
     ap.add_argument('--test', type=int, help='send a test pattern (0=module order, 1=all on, 2=checker) and exit')
     ap.add_argument('--ntp-check', action='store_true', help='measure the clock against NICT once, record and print it')
     ap.add_argument('--ntp-report', action='store_true', help='print statistics of the recorded NTP checks')
+    ap.add_argument('--cmd', help='send a command to the running daemon, e.g. "timer 300" or "pomodoro 25 5"')
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.cmd:
+        with open(cfg['command_file'], 'a') as f:
+            f.write(args.cmd.strip() + '\n')
+        return
     ncfg = ntpcheck.config_from(cfg)
     if args.ntp_check:
         print(ntpcheck.format_line(ntpcheck.record(ncfg, ntpcheck.check(ncfg))))

@@ -6,11 +6,13 @@ import json
 import os
 import socket
 import struct
+import threading
 import time
 
 from . import protocol
 from .canvas import Canvas
 from .font import BIG3, BIG4, BIG_COLON, FONT
+from .timers import Timers
 
 DEFAULTS = {
     'port': '/dev/ttyATH0',
@@ -33,13 +35,18 @@ DEFAULTS = {
     'scroll_speed': 28,              # pixels per second
     'show_ip_on_boot': True,
     'message_file': '/tmp/matrix-clock.msg',   # write text here to scroll it once
+    'command_file': '/tmp/matrix-clock.cmd',   # one command per line, see ClockApp.text_command
     'brightness': {
         'day': 6,
         'night': 0,
         'night_from': '22:00',
         'night_to': '07:00',
         'ldr': {'enabled': False, 'dark': 80, 'bright': 700},  # LDR divider on A0
+        'manual': None,              # 0-15 overrides schedule / LDR (set from the web UI)
     },
+    'alarms': [],                    # [{"time": "07:30", "days": ["mon", ...], "enabled": true, "label": "ALARM"}]
+    'ring': {'alarm': 60, 'timer': 20, 'pomodoro': 4},   # seconds the display flashes
+    'buzzer': {'enabled': False, 'hz': 2000},           # piezo on the MCU (MC_BUZZER_PIN, D5)
 }
 
 
@@ -95,6 +102,58 @@ class ClockApp(object):
         self.level = None
         self.ldr = None
         self.parser = protocol.ReplyParser()
+        self.timers = Timers(cfg, clock)
+        self.alerts = set()         # e.g. {'net'} -> status dot in the top-right corner
+        self.beep_slot = None
+        self.lock = threading.Lock()
+
+    def command(self, cmd, args=None):
+        """Run a control command (from the web API or the command file). Returns a result dict."""
+        a = args or {}
+        tm = self.timers
+        if cmd == 'msg':
+            return {'queued': self.message(a.get('text', ''))}
+        if cmd == 'timer':
+            tm.start_timer(a.get('seconds', 0), a.get('label') or 'TIMER')
+        elif cmd == 'pomodoro':
+            tm.start_pomodoro(a.get('work', 25), a.get('break', 5), a.get('long', 15), a.get('every', 4))
+        elif cmd in ('pause', 'resume', 'cancel', 'dismiss'):
+            getattr(tm, cmd)()
+        elif cmd == 'snooze':
+            tm.snooze(int(a.get('minutes', 5)))
+        elif cmd == 'beep':
+            bz = self.cfg['buzzer']
+            self.t.write(protocol.buzz(a.get('hz', bz['hz']), a.get('ms', 300)))
+        else:
+            raise ValueError('unknown command %r' % cmd)
+        return tm.status()
+
+    def text_command(self, line):
+        """'timer 300 TEA' | 'pomodoro 25 5' | 'pause' | 'resume' | 'cancel' | 'dismiss' |
+        'snooze 5' | 'beep' | 'msg HELLO'"""
+        parts = line.strip().split(None, 1)
+        if not parts:
+            return None
+        cmd, rest = parts[0].lower(), (parts[1] if len(parts) > 1 else '')
+        words = rest.split()
+        if cmd == 'msg':
+            return self.command('msg', {'text': rest})
+        if cmd == 'timer':
+            return self.command('timer', {'seconds': int(words[0]), 'label': ' '.join(words[1:]) or None})
+        if cmd == 'pomodoro':
+            keys = ('work', 'break', 'long', 'every')
+            return self.command('pomodoro', dict(zip(keys, [int(w) for w in words])))
+        if cmd == 'snooze':
+            return self.command('snooze', {'minutes': int(words[0]) if words else 5})
+        return self.command(cmd)
+
+    def message(self, text):
+        """Queue a text to scroll once (thread-safe)."""
+        text = ''.join(ch if 32 <= ord(ch) < 127 else '?' for ch in str(text))[:200].strip()
+        if text:
+            with self.lock:
+                self.queue.append(text)
+        return text
 
     # ------------------------------------------------------------ rendering
     def hms(self):
@@ -103,14 +162,17 @@ class ClockApp(object):
     def digit_layout(self):
         """([(x, font, width) per digit], [colon x], colon bits, row clip)"""
         if self.hms():
-            # [4][1][4] [1][:][1] [4][1][4] [1][:][1] [3][1][3] = 31 columns
-            b = (self.w - 31) // 2
-            xs = [(b, BIG4), (b + 5, BIG4), (b + 12, BIG4), (b + 17, BIG4), (b + 24, BIG3), (b + 28, BIG3)]
-            return xs, [b + 10, b + 22], BIG_COLON, (0, 8)
+            return self.hms_layout()
         base = (self.w - 27) // 2
         xs = [(base, FONT), (base + 6, FONT), (base + 16, FONT), (base + 22, FONT)]
         clip = (0, 7) if self.cfg['clock']['seconds'] != 'none' else (0, 8)
         return xs, [base + 13], 0x14, clip
+
+    def hms_layout(self):
+        # [4][1][4] [1][:][1] [4][1][4] [1][:][1] [3][1][3] = 31 columns
+        b = (self.w - 31) // 2
+        xs = [(b, BIG4), (b + 5, BIG4), (b + 12, BIG4), (b + 17, BIG4), (b + 24, BIG3), (b + 28, BIG3)]
+        return xs, [b + 10, b + 22], BIG_COLON, (0, 8)
 
     def clock_digits(self, lt):
         c = self.cfg['clock']
@@ -163,16 +225,68 @@ class ClockApp(object):
         cv.draw_text(x, text)
         return True
 
+    def render_timer(self, now, cv):
+        tm = self.timers
+        left = tm.remaining(now)
+        if left is None:
+            return
+        if tm.paused_left is not None and (now - int(now)) >= 0.5:
+            return                                   # blink while paused
+        secs = int(left + 0.999)
+        if secs >= 3600:                             # H:MM:SS in the clock layout
+            h, rest = divmod(secs, 3600)
+            digits = '%02d%02d%02d' % (min(h, 99), rest // 60, rest % 60)
+            xs, colons, bits, clip = self.hms_layout()
+            for (x, font), d in zip(xs, digits):
+                cv.draw_glyph(x, font[d], 0, clip)
+            for x in colons:
+                cv.blit_column(x, bits, 0, clip)
+            return
+        icon = {'WORK': 'W', 'BREAK': 'B', 'SNOOZE': 'Z'}.get(tm.label, 'T')
+        x0 = (self.w - 28) // 2
+        cv.draw_glyph(x0, FONT[icon], 0)
+        m, s = divmod(secs, 60)
+        x = x0 + 7
+        for dx, d in zip((0, 5, 12, 17), '%02d%02d' % (m, s)):
+            cv.draw_glyph(x + dx, BIG4[d], 0)
+        cv.blit_column(x + 10, BIG_COLON, 0)
+
+    def render_ring(self, now, cv):
+        r = self.timers.ringing
+        text = r['label']
+        width = Canvas.text_width(text)
+        if width <= self.w:
+            cv.draw_text((self.w - width) // 2, text)
+        else:
+            span = width + 8
+            x = self.w - int((now - r['start']) * self.cfg['scroll_speed']) % (span + self.w)
+            cv.draw_text(x, text)
+        if int((now - r['start']) * 2) % 2 == 1:     # flash: invert every half second
+            for i in range(self.w):
+                cv.buf[i] ^= 0xFF
+
+    def render_alerts(self, now, cv):
+        if self.alerts and (now - int(now)) < 0.5:
+            cv.blit_column(self.w - 1, 0x03, 0)     # blinking dot, top-right
+
     def render(self, now):
         cv = self.canvas
         cv.clear()
-        if self.scroll is None and self.queue:
-            text = self.queue.pop(0)
-            self.scroll = (text, now, Canvas.text_width(text))
+        if self.timers.ringing:
+            self.render_ring(now, cv)
+            return cv
+        with self.lock:
+            if self.scroll is None and self.queue:
+                text = self.queue.pop(0)
+                self.scroll = (text, now, Canvas.text_width(text))
         if self.scroll is not None and self.render_scroll(now, cv):
             return cv
         cv.clear()
-        self.render_clock(now, cv)
+        if self.timers.mode:
+            self.render_timer(now, cv)
+        else:
+            self.render_clock(now, cv)
+        self.render_alerts(now, cv)
         return cv
 
     # ------------------------------------------------------------ scheduling
@@ -180,7 +294,8 @@ class ClockApp(object):
         lt = time.localtime(now)
         d = self.cfg['date']
         minute_key = (lt.tm_yday, lt.tm_hour, lt.tm_min)
-        if d['enabled'] and lt.tm_sec == d['at_second'] and self.last_date_minute != minute_key:
+        busy = self.timers.mode or self.timers.ringing
+        if d['enabled'] and not busy and lt.tm_sec == d['at_second'] and self.last_date_minute != minute_key:
             self.last_date_minute = minute_key
             self.queue.append(time.strftime(d['format'], lt))
         mf = self.cfg.get('message_file')
@@ -190,12 +305,27 @@ class ClockApp(object):
                     text = f.read().strip()
                 os.remove(mf)
                 if text:
-                    self.queue.append(text)
+                    self.message(text)
             except (IOError, OSError):
                 pass
+        cf = self.cfg.get('command_file')
+        if cf and os.path.exists(cf):
+            try:
+                with open(cf) as f:
+                    lines = f.read().splitlines()
+                os.remove(cf)
+            except (IOError, OSError):
+                lines = []
+            for line in lines:
+                try:
+                    self.text_command(line)
+                except (ValueError, IndexError, KeyError):
+                    pass
 
     def target_brightness(self, now):
         b = self.cfg['brightness']
+        if b.get('manual') is not None:
+            return max(0, min(15, int(b['manual'])))
         if b['ldr']['enabled'] and self.ldr is not None:
             lo, hi = b['ldr']['dark'], b['ldr']['bright']
             p = 0.0 if hi == lo else min(1.0, max(0.0, (self.ldr - lo) / float(hi - lo)))
@@ -216,9 +346,19 @@ class ClockApp(object):
 
     def tick(self):
         now = self.now()
+        self.timers.update(now)
         self.schedule(now)
         frame = self.render(now).to_bytes()
         out = b''
+        r = self.timers.ringing
+        bz = self.cfg['buzzer']
+        if r and bz['enabled']:
+            slot = int((now - r['start']) * 2)
+            if slot != self.beep_slot and slot % 2 == 0:   # beep at the start of every second
+                out += protocol.buzz(bz['hz'], 180)
+            self.beep_slot = slot
+        else:
+            self.beep_slot = None
         if now - self.last_sync > 60:
             lt = time.localtime(now)
             out += protocol.time_sync(lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec)

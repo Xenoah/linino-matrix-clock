@@ -8,6 +8,7 @@ CMD_TIME = 0x03
 CMD_PING = 0x04
 CMD_TEST = 0x05
 CMD_POWER = 0x06
+CMD_BUZZ = 0x07
 CMD_STATUS = 0x84
 
 
@@ -47,6 +48,11 @@ def test(pattern=0):
 
 def power(on):
     return packet(CMD_POWER, bytearray([1 if on else 0]))
+
+
+def buzz(hz, ms):
+    """Tone on the MCU's buzzer pin; hz = 0 silences it."""
+    return packet(CMD_BUZZ, struct.pack('<HH', max(0, min(65535, int(hz))), max(0, min(65535, int(ms)))))
 
 
 class ReplyParser(object):

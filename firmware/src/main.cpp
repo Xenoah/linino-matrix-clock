@@ -23,6 +23,9 @@
 #ifndef MC_LDR_PIN
 #define MC_LDR_PIN A0
 #endif
+#ifndef MC_BUZZER_PIN
+#define MC_BUZZER_PIN 5    // optional piezo buzzer (passive or active) to GND
+#endif
 #ifndef MC_DIN_ON_RIGHT
 #define MC_DIN_ON_RIGHT 1  // chain position 0 (next to DIN) is the rightmost module
 #endif
@@ -36,7 +39,7 @@
 #define MC_REV_ROWS 0
 #endif
 
-#define FW_VERSION 1
+#define FW_VERSION 2
 #define WIDTH (MC_MODULES * 8)
 #define FALLBACK_MS 3000UL
 
@@ -47,6 +50,7 @@ enum {
   CMD_PING = 0x04,    // reply CMD_STATUS
   CMD_TEST = 0x05,    // payload: 1 byte pattern id
   CMD_POWER = 0x06,   // payload: 1 byte 0=off 1=on
+  CMD_BUZZ = 0x07,    // payload: uint16 LE frequency Hz (0 = silence), uint16 LE duration ms
   CMD_STATUS = 0x84,
 };
 
@@ -258,6 +262,12 @@ static void handle(Parser &p) {
       break;
     case CMD_POWER:
       if (p.len == 1) maxWriteAll(0x0C, p.buf[0] ? 1 : 0);
+      break;
+    case CMD_BUZZ:
+      if (p.len == 4) {
+        uint16_t hz = p.buf[0] | (p.buf[1] << 8), ms = p.buf[2] | (p.buf[3] << 8);
+        if (hz && ms) tone(MC_BUZZER_PIN, hz, ms); else noTone(MC_BUZZER_PIN);
+      }
       break;
   }
 }

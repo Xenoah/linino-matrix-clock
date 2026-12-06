@@ -5,7 +5,7 @@ Linino ONE と MAX7219 8x32 LED マトリクスで作る高性能 LED マトリ�
 Linux 側（AR9331 / OpenWrt）が毎フレームを描画し、MCU（ATmega32u4）が MAX7219 を SPI で駆動する二層構成。
 Linux の計算力（NTP 時刻・フォント・アニメーション・設定）と MCU のリアルタイム性を両方使う。
 
-> **ステータス: 開発初期（v0.1）。** Linino ONE + MAX7219 8x32（FC-16 タイプ）の実機で、表示・向き・Linux→MCU 通信・フォールバック時計の動作を確認済み。
+> **ステータス: 開発初期（0.x）。** Linino ONE + MAX7219 8x32（FC-16 タイプ）の実機で、表示・向き・Linux→MCU 通信・フォールバック時計の動作を確認済み。
 
 ## 特長
 
@@ -14,6 +14,7 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 - **30fps 描画**: 変化したフレームだけ送信、1 秒ごとにキープアライブ
 - **日付スクロール**: 毎分 30 秒に日付を流す（書式は `strftime`）
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
+- **タイマー / ポモドーロ / アラーム**: カウントダウン（`T 05:00`）、ポモドーロ（作業 W / 休憩 B を自動で切り替え）、曜日指定の毎日アラーム。鳴ると表示が反転点滅し、ブザー（任意）も鳴る
 - **起動時に IP 表示**
 - **時刻精度の監視**: 10 分ごとに NICT（日本標準時）へ NTP で問い合わせ、本体の時計とのずれを評価して記録（NICT が応答しないときは予備サーバーへ）
 - **明るさ制御**: 昼夜スケジュール、または A0 の光センサー（CdS）で自動調光
@@ -56,6 +57,7 @@ lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作
 - Linino ONE
 - MAX7219 8x32 ドットマトリクス（8x8 x 4 連結、FC-16 タイプ）
 - （任意）CdS + 10kΩ の分圧で A0 へ
+- （任意）圧電ブザーを D5 と GND の間へ（アラーム・タイマー用。設定で `buzzer.enabled` を true に）
 
 既定は拡張基板（Uno 形のピン配置）の D10 / D11 / D13 につなぐ配線:
 
@@ -136,6 +138,26 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
 | `ntp_check.log` | `/tmp/matrix-clock/ntp.log` | 1 回 1 行の記録（RAM 上なので再起動で消える） |
 
+## タイマー・アラームの操作
+
+Web 画面のほか、SSH からも操作できる（実行中のデーモンに `/tmp/matrix-clock.cmd` 経由で渡す）。
+
+```
+ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --cmd "timer 300 TEA"'   # 5 分タイマー
+ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --cmd "pomodoro 25 5"'   # 作業 25 分 / 休憩 5 分
+```
+
+| コマンド | 内容 |
+|---|---|
+| `timer <秒> [ラベル]` | カウントダウン（1 時間以上は H:MM:SS 表示） |
+| `pomodoro [作業] [休憩] [長休憩] [何回ごと]` | 既定 25 / 5 / 15 / 4 分 |
+| `pause` / `resume` / `cancel` | 一時停止 / 再開 / 中止 |
+| `dismiss` / `snooze [分]` | 鳴っているのを止める / スヌーズ |
+| `beep` | ブザーのテスト |
+| `msg <文字列>` | 文字列を 1 回スクロール |
+
+アラームは設定ファイルの `alarms`（例: `[{"time": "07:30", "days": ["mon","tue","wed","thu","fri"], "label": "WAKE UP"}]`）か Web 画面で設定する。
+
 ## 時刻精度の監視（NICT）
 
 時計デーモンが 10 分ごとに `ntp.nict.jp` へ SNTP で問い合わせる（起動 30 秒後に初回）。
@@ -185,6 +207,7 @@ python -m unittest discover -s linux/tests
 | `0x04` PING | → MCU | なし | `STATUS` を返す |
 | `0x05` TEST | → MCU | 1 バイト（0=並び確認, 1=全点灯, 2=市松） | テストパターン |
 | `0x06` POWER | → MCU | 1 バイト（0/1） | 表示 OFF/ON |
+| `0x07` BUZZ | → MCU | uint16 LE 周波数 Hz（0 で停止）, uint16 LE 長さ ms | ブザー（`MC_BUZZER_PIN`、既定 D5） |
 | `0x84` STATUS | ← MCU | 12 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit） |
 
 ## ロードマップ
@@ -194,7 +217,7 @@ python -m unittest discover -s linux/tests
 - [x] 8 ドット高の大きい数字フォント（HH:MM:SS）
 - [ ] 表示レイアウトの追加（曜日・気温など）
 - [ ] 天気・気温（HTTPS が使えない旧 Python のため取得方法を検討）
-- [ ] アラーム（ブザーを PWM ピンへ）
+- [x] タイマー・ポモドーロ・アラーム（ブザー対応）
 - [ ] NTP 未同期時の表示
 
 ## ライセンス

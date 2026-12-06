@@ -4,6 +4,8 @@ from __future__ import absolute_import, division
 import threading
 import time
 
+from .compat import ascii_only
+
 DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 
 
@@ -23,7 +25,7 @@ def clean_alarm(a):
     if not days:
         raise ValueError('no days')
     return {'time': '%02d:%02d' % (h, m), 'days': days, 'enabled': bool(a.get('enabled', True)),
-            'label': str(a.get('label') or 'ALARM')[:24]}
+            'label': ascii_only(a.get('label') or 'ALARM')[:24]}
 
 
 class Timers(object):
@@ -50,7 +52,7 @@ class Timers(object):
         with self.lock:
             now = self.now()
             self.mode, self.total, self.end = 'timer', float(seconds), now + seconds
-            self.label, self.paused_left, self.ringing = str(label)[:24], None, None
+            self.label, self.paused_left, self.ringing = ascii_only(label)[:24], None, None
 
     def start_pomodoro(self, work=25, brk=5, long_brk=15, every=4):
         work, brk, long_brk, every = int(work), int(brk), int(long_brk), int(every)

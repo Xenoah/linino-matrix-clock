@@ -172,11 +172,21 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
   </div>
   <div class="muted" id="wNote"></div>
   <h3>場所</h3>
-  <div class="row"><input data-set="weather.name" style="width:120px" placeholder="名前">
-    <label>緯度</label><input type="number" data-set="weather.latitude" step="0.01" min="-90" max="90">
-    <label>経度</label><input type="number" data-set="weather.longitude" step="0.01" min="-180" max="180"></div>
+  <div class="muted" id="wCur"></div>
+  <div class="row">
+    <input id="wQuery" placeholder="地名で検索（例: 相模原、札幌）" style="flex:1;min-width:160px">
+    <button id="wFind">検索</button>
+  </div>
+  <div class="row"><select id="wPick" style="flex:1;min-width:200px;display:none"></select></div>
+  <details>
+    <summary class="muted">緯度・経度を直接入力</summary>
+    <div class="row"><input data-set="weather.name" style="width:140px" placeholder="名前">
+      <label>緯度</label><input type="number" data-set="weather.latitude" step="0.01" min="-90" max="90">
+      <label>経度</label><input type="number" data-set="weather.longitude" step="0.01" min="-180" max="180">
+      <button id="wHere">この端末の位置</button></div>
+  </details>
   <div class="row"><label><input type="checkbox" data-set="weather.enabled"> 日付のあとに流す</label>
-    <button id="wHere">この端末の位置</button><button class="primary" id="wSave">保存</button></div>
+    <button class="primary" id="wSave">保存</button><span class="muted" id="wDirty"></span></div>
 </section>
 
 <section class="wide">
@@ -352,6 +362,7 @@ function fillSettings(s) {
   $('manOn').checked = man != null; $('manVal').value = man == null ? 8 : man; $('manVal').disabled = man == null;
   $('manShow').textContent = man == null ? '' : man;
   renderAlarms(s.alarms || []);
+  showCurrentPlace();
 }
 function collect(prefix) {
   var out = {};
@@ -375,6 +386,37 @@ $('setSave').onclick = function () {
 $('wSave').onclick = function () {
   var c = collect('weather.'); if (!Object.keys(c).length) return toast('変更はありません');
   api('/api/settings', c).then(function (s) { fillSettings(s); toast('保存しました。天気を取り直します'); }).catch(fail);
+};
+function showCurrentPlace() {
+  var n = settings['weather.name'], la = settings['weather.latitude'], lo = settings['weather.longitude'];
+  $('wCur').textContent = '現在: ' + (n || '—') + (la != null ? '（' + (+la).toFixed(2) + ', ' + (+lo).toFixed(2) + '）' : '');
+  $('wDirty').textContent = '';
+}
+var places = [];
+$('wFind').onclick = function () {
+  var q = $('wQuery').value.trim(); if (!q) return;
+  $('wFind').disabled = true;
+  api('/api/geocode?q=' + encodeURIComponent(q)).then(function (j) {
+    places = j.results;
+    var sel = $('wPick'); sel.textContent = '';
+    if (!places.length) { sel.style.display = 'none'; return toast('見つかりませんでした'); }
+    places.forEach(function (p, i) {
+      var o = document.createElement('option'); o.value = i;
+      var where = [p.admin2, p.admin1, p.country_code !== 'JP' ? p.country : null].filter(function (x) { return x && x !== p.name; });
+      o.textContent = p.name + (where.length ? '（' + where.join('・') + '）' : '') + '  ' + p.latitude.toFixed(2) + ', ' + p.longitude.toFixed(2);
+      sel.appendChild(o);
+    });
+    sel.style.display = ''; sel.selectedIndex = 0; sel.onchange();
+  }).catch(fail).then(function () { $('wFind').disabled = false; });
+};
+$('wQuery').onkeydown = function (e) { if (e.key === 'Enter') $('wFind').click(); };
+$('wPick').onchange = function () {
+  var p = places[+this.value]; if (!p) return;
+  var name = p.admin2 && p.admin2 !== p.name && p.admin2.indexOf(p.name) === 0 ? p.admin2 : p.name;
+  document.querySelector('[data-set="weather.name"]').value = name;
+  document.querySelector('[data-set="weather.latitude"]').value = p.latitude.toFixed(4);
+  document.querySelector('[data-set="weather.longitude"]').value = p.longitude.toFixed(4);
+  $('wDirty').textContent = '「' + name + '」を選択中。保存で反映します';
 };
 $('wHere').onclick = function () {
   if (!navigator.geolocation) return toast('この端末では位置を取れません');

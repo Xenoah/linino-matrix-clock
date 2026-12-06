@@ -62,6 +62,29 @@ class ApiTest(unittest.TestCase):
         with open(self.path) as f:
             self.assertEqual(json.load(f)['alarms'][0]['days'], ['sat', 'sun'])
 
+    def test_geocode_and_japanese_place_name(self):
+        seen = []
+
+        def fetch(url):
+            seen.append(url)
+            return json.dumps({'results': [{'name': u'相模原', 'admin1': u'神奈川県',
+                                            'admin2': u'相模原市', 'country_code': 'JP',
+                                            'latitude': 35.567, 'longitude': 139.241}]})
+        res = self.api.geocode(u'相模原', fetch=fetch)['results']
+        self.assertIn('name=%E7%9B%B8%E6%A8%A1%E5%8E%9F', seen[0])
+        self.assertEqual(res[0]['latitude'], 35.567)
+        s = self.api.update_settings({'weather.name': u'相模原市', 'weather.latitude': 35.567,
+                                      'weather.longitude': 139.241})
+        self.assertEqual(s['weather.name'], u'相模原市')
+        with open(self.path) as f:
+            self.assertEqual(json.load(f)['weather']['name'], u'相模原市')
+        self.assertRaises(ValueError, self.api.geocode, '  ')
+
+    def test_non_ascii_message_and_label(self):
+        self.assertEqual(self.api.app.command('msg', {'text': u'HI あ 20°C'})['queued'], 'HI ? 20' + chr(176) + 'C')
+        st = self.api.app.command('timer', {'seconds': 10, 'label': u'お茶'})
+        self.assertEqual(st['label'], '??')
+
     def test_status_and_frame(self):
         self.api.app.tick()
         st = self.api.status()

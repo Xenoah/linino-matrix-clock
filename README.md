@@ -138,7 +138,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `brightness.day` / `night` | 6 / 0 | 0–15 |
 | `brightness.night_from` / `night_to` | 22:00 / 07:00 | 夜間 |
 | `brightness.ldr.enabled` | false | A0 の光センサーで自動調光（`dark`/`bright` は ADC 値） |
-| `weather.latitude` / `longitude` / `name` | 東京 | 天気を取る場所（Web 画面からも変更可） |
+| `weather.latitude` / `longitude` / `name` | 東京 | 天気を取る場所（Web 画面で地名を検索して選べる） |
 | `weather.enabled` | true | 天気の取得と表示 |
 | `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
 | `web.port` / `token` | 8080 / なし | Web 画面と API |
@@ -152,7 +152,8 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 
 - パネルのライブ表示（0.5 秒ごと）と、パネルに流すメッセージ
 - タイマー・ポモドーロ・アラームの操作。鳴っているときは「止める」「スヌーズ」
-- 表示（秒の出し方・コロン・日付）、明るさ（昼夜・手動固定・光センサー）、ブザー、天気の場所。保存すると `/etc/matrix-clock.json` に書き込む
+- 表示（秒の出し方・コロン・日付）、明るさ（昼夜・手動固定・光センサー）、ブザー。保存すると `/etc/matrix-clock.json` に書き込む
+- 天気の場所: 地名で検索して候補から選び「保存」（緯度・経度の直接入力、この端末の位置も可）
 - 記録: NICT とのずれ（±遅延/2 の帯つき）、ルーター / インターネットの応答時間、Wi-Fi 電波強度のグラフ（1 時間〜7 日）と表
 
 | API | 内容 |
@@ -163,6 +164,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `GET /api/settings` / `POST /api/settings` | 設定の取得 / 変更（`{"clock.seconds": "bar"}` のような平らなキー） |
 | `POST /api/cmd` | `{"cmd": "timer", "args": {"seconds": 300}}`（`pomodoro` / `pause` / `resume` / `cancel` / `dismiss` / `snooze` / `beep` / `msg`） |
 | `GET /api/msg?text=...` | 文字列を流す（POST で `{"text": ...}` も可） |
+| `GET /api/geocode?q=...` | 地名検索（天気の場所選び用、Open-Meteo） |
 
 LAN 内の誰でも操作できる。制限したいときは設定に `"web": {"token": "好きな文字列"}` を入れると、`?token=...` か `X-Token` ヘッダーが必要になる（Web 画面は `http://linino.local:8080/?token=...` で開く）。
 Web 画面を開いている間はライブ表示の取得で CPU 使用率が上がる（約 30% → 45%）。

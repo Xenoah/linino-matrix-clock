@@ -11,6 +11,7 @@ import time
 
 from . import protocol
 from .canvas import Canvas
+from .compat import ascii_only
 from .font import BIG3, BIG4, BIG_COLON, FONT
 from .timers import Timers
 
@@ -168,7 +169,7 @@ class ClockApp(object):
 
     def message(self, text):
         """Queue a text to scroll once (thread-safe)."""
-        text = ''.join(ch if 32 <= ord(ch) < 127 else '?' for ch in str(text))[:200].strip()
+        text = ascii_only(text)[:200].strip()
         if text:
             with self.lock:
                 self.queue.append(text)

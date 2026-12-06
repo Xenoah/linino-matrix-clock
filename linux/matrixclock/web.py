@@ -10,6 +10,7 @@
   POST /api/settings          {"clock.seconds": "bar", ...} -> applied and saved
   POST /api/cmd               {"cmd": "timer", "args": {"seconds": 300}}
   GET|POST /api/msg?text=...  scroll a message (handy for curl)
+  GET  /api/geocode?q=...     place search for the weather location
 
 Set web.token in the config to require ?token=... or an X-Token header.
 """
@@ -23,16 +24,21 @@ import time
 try:  # Python 2
     from BaseHTTPServer import BaseHTTPRequestHandler, HTTPServer
     from SocketServer import ThreadingMixIn
+    from urllib import quote
+    from urllib2 import urlopen
     from urlparse import parse_qs, urlparse
 except ImportError:  # Python 3
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from socketserver import ThreadingMixIn
-    from urllib.parse import parse_qs, urlparse
+    from urllib.parse import parse_qs, quote, urlparse
+    from urllib.request import urlopen
 
 from . import __version__, ntpcheck
+from .compat import to_text
 from .timers import parse_hm
 
 DEFAULTS = {'enabled': True, 'port': 8080, 'token': ''}
+GEOCODE_URL = 'http://geocoding-api.open-meteo.com/v1/search'
 WWW = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'www')
 
 
@@ -74,7 +80,7 @@ def _choice(*opts):
 
 def _str(n):
     def f(v):
-        v = str(v).strip()
+        v = to_text(v).strip()
         if not v or len(v) > n:
             raise ValueError('text must be 1..%d chars' % n)
         return v
@@ -273,6 +279,22 @@ class Api(object):
                 os.remove(self.cfg_path)
             os.rename(tmp, self.cfg_path)
 
+    def geocode(self, query, fetch=None):
+        """Place search for the weather location (Open-Meteo geocoding over HTTP)."""
+        q = to_text(query).strip()
+        if not q or len(q) > 60:
+            raise ValueError('search text must be 1..60 chars')
+        url = '%s?name=%s&count=10&language=ja&format=json' % (GEOCODE_URL, quote(q.encode('utf-8')))
+        raw = (fetch or (lambda u: urlopen(u, timeout=10).read()))(url)
+        data = json.loads(raw.decode('utf-8') if isinstance(raw, bytes) else raw)
+        out = []
+        for r in data.get('results') or []:
+            out.append({'name': r.get('name'), 'admin1': r.get('admin1'), 'admin2': r.get('admin2'),
+                        'country': r.get('country'), 'country_code': r.get('country_code'),
+                        'latitude': r.get('latitude'), 'longitude': r.get('longitude'),
+                        'population': r.get('population')})
+        return {'results': out}
+
     def command(self, body):
         return self.app.command(body.get('cmd'), body.get('args') or {})
 
@@ -327,6 +349,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(api.ntp(int(q.get('limit', ['0'])[0]) or None))
             if path == '/api/net':
                 return self.send_json(api.net(int(q.get('limit', ['0'])[0]) or None))
+            if path == '/api/geocode':
+                return self.send_json(api.geocode(q.get('q', [''])[0]))
         if path == '/api/msg':
             text = q.get('text', [''])[0] or (self.body().get('text', '') if method == 'POST' else '')
             return self.send_json(api.app.command('msg', {'text': text}))

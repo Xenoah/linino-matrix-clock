@@ -18,6 +18,7 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 - **タイマー / ポモドーロ / アラーム**: カウントダウン（`T 05:00`）、ポモドーロ（作業 W / 休憩 B を自動で切り替え）、曜日指定の毎日アラーム。鳴ると表示が反転点滅し、ブザー（任意）も鳴る
 - **Web 画面（スマホ対応）**: `http://linino.local:8080/` でパネルのライブ表示、メッセージ送信、タイマー・ポモドーロ・アラーム、表示・明るさ・ブザー・天気の設定、時刻のずれとネットワークのグラフ
 - **通知 API**: `curl "http://linino.local:8080/api/msg?text=BUILD%20OK"` でパネルに流せる（CI・Home Assistant などから）
+- **LAN 向け NTP サーバー**: NICT に同期した本体の時計を家の中に配信（`sh linux/ntp-server.sh`）。PC などの時刻合わせ先にできる
 - **起動時に IP 表示**
 - **時刻精度の監視**: 10 分ごとに NICT（日本標準時）へ NTP で問い合わせ、本体の時計とのずれを評価して記録（NICT が応答しないときは予備サーバーへ）
 - **明るさ制御**: 昼夜スケジュール、または A0 の光センサー（CdS）で自動調光
@@ -186,6 +187,24 @@ ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --cmd "pomodoro 25 5"' 
 
 アラームは設定ファイルの `alarms`（例: `[{"time": "07:30", "days": ["mon","tue","wed","thu","fri"], "label": "WAKE UP"}]`）か Web 画面で設定する。
 
+## LAN 向け NTP サーバー
+
+```
+sh linux/ntp-server.sh            # 有効化（ssh ホスト名の既定は linino）
+sh linux/ntp-server.sh linino off # OpenWrt の既定（クライアントのみ・pool.ntp.org）に戻す
+```
+
+OpenWrt の busybox `ntpd` を `ntp.nict.jp`（予備: mfeed、OpenWrt pool）に同期させ、`-l` で LAN に UDP 123 番で時刻を配る（stratum 2）。
+状態は Web 画面の「NTP サーバー」に出る。Windows の同期先にするには管理者の PowerShell で:
+
+```
+w32tm /config /manualpeerlist:"linino.local,0x8" /syncfromflags:manual /update
+Restart-Service w32time
+w32tm /resync /force
+```
+
+元に戻すには `w32tm /config /manualpeerlist:"time.windows.com,0x8" /syncfromflags:manual /update` のあと同じく再起動・再同期。
+
 ## 時刻精度の監視（NICT）
 
 時計デーモンが 10 分ごとに `ntp.nict.jp` へ SNTP で問い合わせる（起動 30 秒後に初回）。
@@ -247,6 +266,7 @@ python -m unittest discover -s linux/tests
 - [x] 天気・気温（Open-Meteo を HTTP で取得）
 - [x] ネットワーク監視
 - [x] タイマー・ポモドーロ・アラーム（ブザー対応）
+- [x] LAN 向け NTP サーバー
 - [ ] NTP 未同期時の表示
 
 ## ライセンス

@@ -13,6 +13,10 @@
 //    (~140 fps) with sub-pixel motion
 //  * smooth scrolling: Linux sends a window of text columns plus a speed and
 //    the MCU moves it with sub-pixel precision between updates
+// Since v4 it also plays sound on D6 (OC4D): 10-bit PWM at 47 kHz from the
+// 48 MHz PLL, fed with 8-bit mu-law samples streamed from Linux at ~11 kHz
+// (pre-recorded speech) or with a built-in sine generator (time signal).
+// Put an RC low-pass filter and a small amplifier (e.g. PAM8403) before the speaker.
 // If nothing arrives for FALLBACK_MS the MCU shows its own clock (time kept
 // from the last TIME sync) so the display never freezes.
 //
@@ -50,7 +54,7 @@
 #define MC_REV_ROWS 0
 #endif
 
-#define FW_VERSION 3
+#define FW_VERSION 4
 #define WIDTH (MC_MODULES * 8)
 #define NPIX (WIDTH * 8)
 #define FALLBACK_MS 3000UL
@@ -75,6 +79,8 @@ enum {
                       //   animate from what is on the panel now to the content that follows
   CMD_SCROLL = 0x0B,  // i16 speed (px/s * 16), u16 offset (1/256 px), up to SCROLL_MAX columns
                       //   screen column x shows window column x + offset/256 + speed * t
+  CMD_AUDIO = 0x0C,   // mu-law samples for the speaker (11027 Hz); empty payload = stop now
+  CMD_TONE = 0x0D,    // u16 Hz (0 = stop), u16 ms, u8 volume 0..255, u8 flags (bit0 = fade out)
   CMD_STATUS = 0x84,
 };
 
@@ -230,7 +236,7 @@ static void timerBegin() {
 
 // ------------------------------------------------------------------ engine state
 static uint8_t content[NPIX / 2];   // static picture, 4 bits per pixel
-static uint8_t from[NPIX];          // panel snapshot when the running transition started
+static uint8_t from[NPIX / 2];      // panel snapshot when the running transition started (4 bits/pixel)
 static uint8_t cur[NPIX];           // what is shown, 0..255, after fading
 static uint8_t scr[SCROLL_MAX];     // scroll window, one bit per pixel
 static uint8_t scrN = 0;
@@ -314,7 +320,9 @@ static inline __attribute__((always_inline)) uint8_t live(int16_t x, int8_t y) {
 }
 
 static inline __attribute__((always_inline)) uint8_t old(int16_t x, int8_t y) {
-  return (x < 0 || x >= WIDTH || y < 0 || y > 7 || !(fxRows >> y & 1)) ? 0 : from[x * 8 + y];
+  if (x < 0 || x >= WIDTH || y < 0 || y > 7 || !(fxRows >> y & 1)) return 0;
+  uint8_t v = from[x * 4 + (y >> 1)];
+  return ((y & 1) ? v >> 4 : v & 0x0F) * 17;
 }
 static inline __attribute__((always_inline)) uint8_t neu(int16_t x, int8_t y) {
   return (y >= 0 && y <= 7 && !(fxRows >> y & 1)) ? 0 : live(x, y);
@@ -617,20 +625,187 @@ static uint32_t framesRx = 0;
 static uint16_t crcErrors = 0;
 static bool testActive = false;
 
+// ------------------------------------------------------------------ sound (D6, OC4D)
+#define ABUF 512                       // stream buffer: ~46 ms at 11 kHz
+static uint8_t aring[ABUF];
+static volatile uint16_t aHead = 0, aTail = 0;
+static volatile uint8_t aActive = 0;   // samples have been arriving (for the underrun count)
+static volatile uint16_t underruns = 0;
+static volatile uint16_t toneInc = 0, toneLeft = 0, toneEnv = 0, toneStep = 0;
+static volatile uint8_t toneVol = 0;
+static volatile uint16_t buzzInc = 0;  // piezo on MC_BUZZER_PIN, square wave made in the same interrupt
+static volatile uint16_t buzzLeft = 0;
+static volatile uint8_t *buzzPin;
+static uint8_t buzzMask;
+#define SAMPLE_HZ 11027                // 16 MHz / 1451
+
+// G.711 mu-law -> 10-bit PWM value (512 = silence)
+static const uint16_t ULAW10[256] PROGMEM = {
+  11, 27, 43, 59, 75, 91, 107, 123, 139, 155, 171, 187, 203, 219, 235, 251,
+  263, 271, 279, 287, 294, 302, 310, 318, 326, 334, 342, 350, 358, 366, 374, 382,
+  388, 392, 396, 400, 404, 408, 412, 416, 420, 424, 428, 432, 436, 440, 444, 448,
+  451, 453, 455, 457, 459, 461, 463, 465, 467, 469, 471, 473, 475, 477, 479, 481,
+  483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498,
+  498, 499, 499, 500, 500, 501, 501, 502, 502, 503, 503, 504, 504, 505, 505, 506,
+  506, 506, 507, 507, 507, 507, 508, 508, 508, 508, 509, 509, 509, 509, 510, 510,
+  510, 510, 510, 511, 511, 511, 511, 511, 511, 511, 511, 512, 512, 512, 512, 512,
+  1013, 997, 981, 965, 949, 933, 917, 901, 885, 869, 853, 837, 821, 805, 789, 773,
+  761, 753, 745, 737, 730, 722, 714, 706, 698, 690, 682, 674, 666, 658, 650, 642,
+  636, 632, 628, 624, 620, 616, 612, 608, 604, 600, 596, 592, 588, 584, 580, 576,
+  573, 571, 569, 567, 565, 563, 561, 559, 557, 555, 553, 551, 549, 547, 545, 543,
+  541, 540, 539, 538, 537, 536, 535, 534, 533, 532, 531, 530, 529, 528, 527, 526,
+  526, 525, 525, 524, 524, 523, 523, 522, 522, 521, 521, 520, 520, 519, 519, 518,
+  518, 518, 517, 517, 517, 517, 516, 516, 516, 516, 515, 515, 515, 515, 514, 514,
+  514, 514, 514, 513, 513, 513, 513, 513, 513, 513, 513, 512, 512, 512, 512, 512};
+static const int8_t SINE[256] PROGMEM = {
+  0, 3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46,
+  49, 51, 54, 57, 60, 63, 65, 68, 71, 73, 76, 78, 81, 83, 85, 88,
+  90, 92, 94, 96, 98, 100, 102, 104, 106, 107, 109, 111, 112, 113, 115, 116,
+  117, 118, 120, 121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127,
+  127, 127, 127, 127, 126, 126, 126, 125, 125, 124, 123, 122, 122, 121, 120, 118,
+  117, 116, 115, 113, 112, 111, 109, 107, 106, 104, 102, 100, 98, 96, 94, 92,
+  90, 88, 85, 83, 81, 78, 76, 73, 71, 68, 65, 63, 60, 57, 54, 51,
+  49, 46, 43, 40, 37, 34, 31, 28, 25, 22, 19, 16, 12, 9, 6, 3,
+  0, -3, -6, -9, -12, -16, -19, -22, -25, -28, -31, -34, -37, -40, -43, -46,
+  -49, -51, -54, -57, -60, -63, -65, -68, -71, -73, -76, -78, -81, -83, -85, -88,
+  -90, -92, -94, -96, -98, -100, -102, -104, -106, -107, -109, -111, -112, -113, -115, -116,
+  -117, -118, -120, -121, -122, -122, -123, -124, -125, -125, -126, -126, -126, -127, -127, -127,
+  -127, -127, -127, -127, -126, -126, -126, -125, -125, -124, -123, -122, -122, -121, -120, -118,
+  -117, -116, -115, -113, -112, -111, -109, -107, -106, -104, -102, -100, -98, -96, -94, -92,
+  -90, -88, -85, -83, -81, -78, -76, -73, -71, -68, -65, -63, -60, -57, -54, -51,
+  -49, -46, -43, -40, -37, -34, -31, -28, -25, -22, -19, -16, -12, -9, -6, -3};
+
+static inline void pwmOut(uint16_t v) {
+  TC4H = v >> 8;
+  OCR4D = v & 0xFF;
+}
+
+ISR(TIMER3_COMPA_vect) {
+  static uint16_t tonePh = 0, buzzPh = 0;
+  uint16_t out = 512;
+  uint16_t t = aTail;
+  if (t != aHead) {
+    out = pgm_read_word(&ULAW10[aring[t]]);
+    aTail = t + 1 == ABUF ? 0 : t + 1;
+  } else {
+    if (aActive) { underruns++; aActive = 0; }
+    if (toneLeft) {
+      tonePh += toneInc;
+      uint8_t amp = ((uint16_t)toneVol * (toneEnv >> 8)) >> 8;
+      out = 512 + (((int16_t)(int8_t)pgm_read_byte(&SINE[tonePh >> 8]) * amp) >> 6);
+      if (toneEnv > toneStep) toneEnv -= toneStep;
+      if (--toneLeft < 64) toneEnv = toneEnv > 1024 ? toneEnv - 1024 : 0;   // short release, no click
+    }
+  }
+  pwmOut(out);
+  if (buzzLeft) {
+    uint16_t before = buzzPh;
+    buzzPh += buzzInc;
+    if ((before ^ buzzPh) & 0x8000) *buzzPin = buzzMask;     // toggle = square wave
+    if (--buzzLeft == 0 && (buzzPh & 0x8000)) *buzzPin = buzzMask;   // end low
+  }
+}
+
+static void audioBegin() {
+  pinMode(6, OUTPUT);                  // OC4D
+  PLLFRQ = (PLLFRQ & ~(_BV(PLLTM1) | _BV(PLLTM0))) | _BV(PLLTM0);   // Timer4 clock = PLL 48 MHz
+  TCCR4A = 0;
+  TCCR4B = 0;
+  TCCR4D = 0;                          // fast PWM
+  TC4H = 3; OCR4C = 0xFF;              // TOP 1023 -> 46.9 kHz carrier
+  pwmOut(512);
+  TCCR4C = _BV(COM4D1) | _BV(PWM4D);
+  TCCR4B = _BV(CS40);
+  pinMode(MC_BUZZER_PIN, OUTPUT);
+  digitalWrite(MC_BUZZER_PIN, LOW);
+  buzzPin = portInputRegister(digitalPinToPort(MC_BUZZER_PIN));
+  buzzMask = digitalPinToBitMask(MC_BUZZER_PIN);
+  TCCR3A = 0;
+  TCCR3B = _BV(WGM32) | _BV(CS30);    // CTC, clk/1
+  OCR3A = 1450;                        // 11027 Hz sample clock
+  TIMSK3 = _BV(OCIE3A);
+}
+
+static uint16_t audioFree() {
+  uint8_t sreg = SREG;
+  cli();
+  uint16_t used = aHead >= aTail ? aHead - aTail : ABUF - aTail + aHead;
+  SREG = sreg;
+  return ABUF - 1 - used;
+}
+
+static void audioStop() {
+  uint8_t sreg = SREG;
+  cli();
+  aHead = aTail;
+  aActive = 0;
+  toneLeft = 0;
+  SREG = sreg;
+}
+
+static void playTone(uint16_t hz, uint16_t ms, uint8_t vol, uint8_t flags) {
+  uint32_t n = (uint32_t)ms * SAMPLE_HZ / 1000;
+  if (n > 65535) n = 65535;
+  uint8_t sreg = SREG;
+  cli();
+  toneInc = (uint32_t)hz * 65536UL / SAMPLE_HZ;
+  toneVol = vol;
+  toneEnv = 0xFFFF;
+  toneStep = (flags & 1) && n ? 0xFFFF / n : 0;
+  toneLeft = hz ? n : 0;
+  SREG = sreg;
+}
+
+static void buzz(uint16_t hz, uint16_t ms) {
+  uint32_t n = (uint32_t)ms * SAMPLE_HZ / 1000;
+  if (n > 65535) n = 65535;
+  uint8_t sreg = SREG;
+  cli();
+  buzzInc = (uint32_t)hz * 2 * 65536UL / SAMPLE_HZ / 2;
+  buzzLeft = hz ? n : 0;
+  SREG = sreg;
+  if (!hz) digitalWrite(MC_BUZZER_PIN, LOW);
+}
+
+// ------------------------------------------------------------------ parser
+// Sound packets are copied straight into the stream buffer while they arrive
+// and committed only when the CRC matches, so they need no packet buffer.
 #define PBUF (NPIX / 2 > 4 + SCROLL_MAX ? NPIX / 2 : 4 + SCROLL_MAX)
 struct Parser {
   Stream *io;
+  uint8_t *buf;
+  uint8_t cap;
   uint8_t state, cmd, len, idx, crc;
-  uint8_t buf[PBUF];
+  uint16_t aw;                         // write position in the stream buffer
+  bool drop;                           // sound packet did not fit
 };
+static uint16_t audioDrops = 0;
+
+// Free-RAM watermark: the gap between the variables and the stack is filled
+// with a pattern at boot; the untouched part is what the stack never used.
+extern uint8_t __bss_end;
+static void stackPaint() {
+  uint8_t *p = &__bss_end;
+  uint8_t here;
+  while (p < &here - 32) *p++ = 0xA5;
+}
+static uint16_t stackFree() {
+  uint8_t *p = &__bss_end;
+  uint16_t n = 0;
+  while (*p++ == 0xA5) n++;
+  return n;
+}
 
 static void sendStatus(Stream *io) {
+  uint16_t sf = stackFree();
   uint16_t ldr = analogRead(MC_LDR_PIN);
   uint32_t up = millis() / 1000;
-  uint8_t p[17] = {FW_VERSION, MC_MODULES, (uint8_t)ldr, (uint8_t)(ldr >> 8),
+  uint8_t p[23] = {FW_VERSION, MC_MODULES, (uint8_t)ldr, (uint8_t)(ldr >> 8),
                    (uint8_t)framesRx, (uint8_t)(framesRx >> 8), (uint8_t)(framesRx >> 16), (uint8_t)(framesRx >> 24),
                    (uint8_t)crcErrors, (uint8_t)(crcErrors >> 8), (uint8_t)up, (uint8_t)(up >> 8),
-                   (uint8_t)fps, (uint8_t)(fps >> 8), gray, (uint8_t)renderUs, (uint8_t)(renderUs >> 8)};
+                   (uint8_t)fps, (uint8_t)(fps >> 8), gray, (uint8_t)renderUs, (uint8_t)(renderUs >> 8),
+                   (uint8_t)underruns, (uint8_t)(underruns >> 8), (uint8_t)audioDrops, (uint8_t)(audioDrops >> 8),
+                   (uint8_t)sf, (uint8_t)(sf >> 8)};
   uint8_t crc = crc8(crc8(0, CMD_STATUS), sizeof(p));
   io->write(0xA5); io->write(0x5A); io->write(CMD_STATUS); io->write((uint8_t)sizeof(p));
   for (uint8_t i = 0; i < sizeof(p); i++) { io->write(p[i]); crc = crc8(crc, p[i]); }
@@ -681,7 +856,10 @@ static void handle(Parser &p) {
         if (!fxMs) fxId = FX_NONE;
         fxT0 = now;
         fxP = fxE = 0;
-        memcpy(from, cur, NPIX);
+        for (uint16_t i = 0; i < NPIX; i += 2) {
+          uint8_t a = cur[i] + 8 > 255 ? 15 : (cur[i] + 8) / 17, c = cur[i + 1] + 8 > 255 ? 15 : (cur[i + 1] + 8) / 17;
+          from[i >> 1] = a | c << 4;
+        }
       }
       break;
     case CMD_FX:
@@ -724,8 +902,14 @@ static void handle(Parser &p) {
     case CMD_BUZZ:
       if (p.len == 4) {
         uint16_t hz = b[0] | (b[1] << 8), ms = b[2] | (b[3] << 8);
-        if (hz && ms) tone(MC_BUZZER_PIN, hz, ms); else noTone(MC_BUZZER_PIN);
+        buzz(ms ? hz : 0, ms);
       }
+      break;
+    case CMD_TONE:
+      if (p.len >= 6) playTone(b[0] | (b[1] << 8), b[2] | (b[3] << 8), b[4], b[5]);
+      break;
+    case CMD_AUDIO:          // (non-empty sound packets never get here, see feed())
+      audioStop();
       break;
   }
 }
@@ -739,7 +923,33 @@ static void feed(Parser &p) {
       case 2: p.cmd = b; p.crc = crc8(0, b); p.state = 3; break;
       case 3:
         p.len = b; p.idx = 0; p.crc = crc8(p.crc, b);
-        p.state = (b > sizeof(p.buf)) ? 0 : (b ? 4 : 5);
+        if (p.cmd == CMD_AUDIO && b) {
+          p.state = 6;
+          p.drop = b > audioFree();
+          p.aw = aHead;
+        } else {
+          p.state = (b > p.cap) ? 0 : (b ? 4 : 5);
+        }
+        break;
+      case 6:                // sound samples straight into the ring
+        p.crc = crc8(p.crc, b);
+        if (!p.drop) {
+          aring[p.aw] = b;
+          if (++p.aw == ABUF) p.aw = 0;
+        }
+        if (++p.idx >= p.len) p.state = 7;
+        break;
+      case 7:
+        if (b != p.crc) crcErrors++;
+        else if (p.drop) audioDrops++;
+        else {
+          uint8_t sreg = SREG;
+          cli();
+          aHead = p.aw;
+          aActive = 1;
+          SREG = sreg;
+        }
+        p.state = 0;
         break;
       case 4:
         p.buf[p.idx++] = b; p.crc = crc8(p.crc, b);
@@ -753,11 +963,14 @@ static void feed(Parser &p) {
   }
 }
 
-static Parser linkParser = {&Serial1};
-static Parser usbParser = {&Serial};
+static uint8_t linkBuf[PBUF];
+static uint8_t usbBuf[4 + SCROLL_MAX];      // USB: everything but grayscale frames
+static Parser linkParser = {&Serial1, linkBuf, sizeof(linkBuf)};
+static Parser usbParser = {&Serial, usbBuf, sizeof(usbBuf)};
 
 // ------------------------------------------------------------------ main
 void setup() {
+  stackPaint();
   digitalWrite(MC_CS_PIN, HIGH);
   pinMode(MC_CS_PIN, OUTPUT);
   busBegin();
@@ -765,6 +978,7 @@ void setup() {
   maxInit();
   writePlane(planes[0][0], true);   // blank
   timerBegin();
+  audioBegin();
   Serial1.begin(MC_LINK_BAUD);
   Serial.begin(115200);
 }

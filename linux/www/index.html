@@ -186,15 +186,22 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
   <div class="row"><label><input type="checkbox" data-set="buzzer.enabled"> 有効</label>
     <input type="number" data-set="buzzer.hz" min="100" max="8000" step="100"> <label>Hz</label>
     <button data-cmd="beep">テスト</button></div>
+  <h3>スピーカー（D6、ファームウェア v4 以降）</h3>
+  <div class="row"><label><input type="checkbox" data-set="speaker.enabled"> 有効</label>
+    <label>音量</label><input type="range" data-set="speaker.volume" min="0" max="100" style="width:140px">
+    <button data-say="time">時刻を読み上げ</button><button data-say="weather">天気を読み上げ</button>
+    <button data-cmd="hush">止める</button></div>
+  <div class="muted" id="spkInfo">D6 → RC フィルター → アンプ（PAM8403 など）→ スピーカー。有効にすると時報・アラームの音もスピーカーから鳴ります。</div>
   <h3>時報</h3>
   <div class="row"><label><input type="checkbox" data-set="chime.enabled"> 毎正時</label>
     <select data-set="chime.sound"><option value="pips">ピッ・ピッ・ピッ・ポーン</option>
       <option value="single">ポーンだけ</option><option value="none">音なし</option></select>
     <label><input type="checkbox" data-set="chime.visual"> 光で知らせる</label>
-    <label><input type="checkbox" data-set="chime.half_hour"> 30 分にも</label></div>
+    <label><input type="checkbox" data-set="chime.half_hour"> 30 分にも</label>
+    <label><input type="checkbox" data-set="chime.voice"> 声で予告（スピーカー）</label></div>
   <div class="row"><label>音を鳴らさない時間</label><input type="time" data-set="chime.quiet_from"> <label>〜</label><input type="time" data-set="chime.quiet_to">
     <button data-cmd="chime">今鳴らす</button></div>
-  <div class="muted">59 分 57・58・59 秒に短い音、00 秒ちょうどに長い音（NICT に合わせた時計で数 ms 以内）。光は秒の数字が点滅し、正時に光の線が流れます。音はブザーが有効なときだけ鳴ります。</div>
+  <div class="muted">59 分 57・58・59 秒に短い音、00 秒ちょうどに長い音（NICT に合わせた時計で数 ms 以内）。光は秒の数字が点滅し、正時に光の線が流れます。音はブザーかスピーカーが有効なときだけ鳴ります。スピーカーでは「午後3時をお知らせします」と予告してから鳴ります。</div>
   <div class="row"><button class="primary" id="setSave">保存</button><span class="muted" id="setNote"></span></div>
 </section>
 
@@ -349,7 +356,11 @@ Array.prototype.forEach.call(document.querySelectorAll('[data-timer]'), function
 });
 Array.prototype.forEach.call(document.querySelectorAll('[data-cmd]'), function (b) {
   b.onclick = function () { cmd(b.dataset.cmd).then(function () { if (b.dataset.cmd === 'beep') toast('鳴らしました（ブザーが無効だと鳴りません）');
-    if (b.dataset.cmd === 'chime') toast('時報を流しています（3 秒後にポーン）'); }); };
+    if (b.dataset.cmd === 'chime') toast('時報を流しています'); }); };
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-say]'), function (b) {
+  b.onclick = function () { api('/api/cmd', { cmd: 'say', args: { what: b.dataset.say } })
+    .then(function (r) { toast('読み上げ中（' + r.seconds + ' 秒）'); }).catch(fail); };
 });
 $('tmStart').onclick = function () {
   var s = (+$('tmMin').value || 0) * 60 + (+$('tmSec').value || 0);
@@ -406,7 +417,7 @@ function collect(prefix) {
   var out = {};
   Array.prototype.forEach.call(document.querySelectorAll('[data-set]'), function (el) {
     var k = el.dataset.set; if (prefix && k.indexOf(prefix) !== 0) return; if (!prefix && k.indexOf('weather.') === 0) return;
-    var v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value;
+    var v = el.type === 'checkbox' ? el.checked : (el.type === 'number' || el.type === 'range') ? +el.value : el.value;
     if (v !== settings[k]) out[k] = v;
   });
   return out;
@@ -497,6 +508,10 @@ function pollStatus() {
     $('bBright').textContent = s.brightness == null ? '–' : s.brightness;
     $('bFw').textContent = s.mcu ? 'v' + s.mcu.fw : '–';
     $('bErr').textContent = s.mcu ? s.mcu.crc_errors : '–';
+    var sp = s.speaker, vi = sp && sp.voice;
+    if (sp) $('spkInfo').textContent = (sp.ready ? 'スピーカー出力中' : 'スピーカー無効（またはファームウェアが v4 未満）') + '・' +
+      (vi && vi.clips ? '音声 ' + vi.clips + ' クリップ ' + (vi.credit || '') : '音声クリップ未インストール（tools/make_voice.py）') +
+      (sp.speaking ? '・再生中' : '');
     $('bFps').textContent = s.mcu && s.mcu.fps != null ? (s.engine ? s.mcu.fps + ' fps' + (s.mcu.gray ? '・階調' : '') : '停止中') : '–';
     var up = Math.floor(s.uptime); $('bUp').textContent = up > 3600 ? Math.floor(up / 3600) + ' 時間' : Math.floor(up / 60) + ' 分';
     var ns = s.ntp_server;

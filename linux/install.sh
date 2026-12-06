@@ -10,7 +10,8 @@ H=${1:-linino}
 cd "$(dirname "$0")"
 
 echo ">> copying files to $H"
-tar cf - --exclude=__pycache__ --exclude='*.pyc' matrixclock matrix_clock.py www | \
+VOICE=; [ -f voice/index.json ] && VOICE=voice      # speech clips from tools/make_voice.py (optional)
+tar cf - --exclude=__pycache__ --exclude='*.pyc' matrixclock matrix_clock.py www $VOICE | \
   ssh "$H" 'rm -rf /usr/lib/matrix-clock && mkdir -p /usr/lib/matrix-clock && tar xf - -C /usr/lib/matrix-clock'
 ssh "$H" 'cat > /etc/init.d/matrix-clock && chmod +x /etc/init.d/matrix-clock' < matrix-clock.init
 ssh "$H" '[ -f /etc/matrix-clock.json ] || cat > /etc/matrix-clock.json' < matrix-clock.json

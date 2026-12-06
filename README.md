@@ -21,6 +21,7 @@ Linux の計算力（NTP 時刻・フォント・天気・設定・Web）と MCU
 - **ネットワーク監視**: 1 分ごとにルーター・インターネット（1.1.1.1 / 8.8.8.8）への ping、DNS、Wi-Fi 電波強度を記録。インターネットが 2 回続けて落ちたら右上のドットが点滅し `NET DOWN`、戻ったら `NET OK (down N min)` を流す
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
 - **時報**: 59 分 57・58・59 秒に「ピッ」、00 秒ちょうどに「ポーン」（NICT に合わせた時計で数 ms 以内）。ブザーがなくても秒の数字の点滅と光の線で知らせる。夜は音だけ止める・30 分にも鳴らすも設定できる
+- **しゃべる（ファーム v4 + スピーカー）**: MCU の PWM（D6）で音を出す。時報は「午後3時をお知らせします」（ずんだもん）と予告してからサイン波のピッ・ピッ・ピッ・ポーン。時刻と天気の読み上げも（「ただいま 午後3時25分です」「今日の天気は 雨、最高気温 12度 …」）。声は PC の VOICEVOX で一度だけ作って本体に入れるので、本体はネットなしでもしゃべる
 - **タイマー / ポモドーロ / アラーム**: カウントダウン（`T 05:00`）、ポモドーロ（作業 W / 休憩 B を自動で切り替え）、曜日指定の毎日アラーム。鳴ると表示が反転点滅し、ブザー（任意）も鳴る
 - **Web 画面（スマホ対応）**: `http://linino.local:8080/` でパネルのライブ表示、メッセージ送信、タイマー・ポモドーロ・アラーム、表示・明るさ・ブザー・天気の設定、時刻のずれとネットワークのグラフ
 - **通知 API**: `curl "http://linino.local:8080/api/msg?text=BUILD%20OK"` でパネルに流せる（CI・Home Assistant などから）
@@ -77,6 +78,7 @@ lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作
 - MAX7219 8x32 ドットマトリクス（8x8 x 4 連結、FC-16 タイプ）
 - （任意）CdS + 10kΩ の分圧で A0 へ
 - （任意）圧電ブザーを D5 と GND の間へ（アラーム・タイマー用。設定で `buzzer.enabled` を true に）
+- （任意）スピーカー: D6 → RC フィルター → 小型アンプ（PAM8403 モジュールなど）→ スピーカー（設定で `speaker.enabled` を true に。下の「音声」を参照）
 
 既定は拡張基板（Uno 形のピン配置）の D10 / D11 / D13 につなぐ配線:
 
@@ -163,9 +165,12 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `weather.enabled` | true | 天気の取得と表示 |
 | `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
 | `web.port` / `token` | 8080 / なし | Web 画面と API |
-| `chime.enabled` / `sound` | true / `pips` | 時報。`pips` = ピッ・ピッ・ピッ・ポーン（440Hz × 3 + 880Hz 1 秒）、`single` = ポーンだけ、`none` = 音なし（音はブザー有効時のみ） |
+| `chime.enabled` / `sound` | true / `pips` | 時報。`pips` = ピッ・ピッ・ピッ・ポーン（440Hz × 3 + 880Hz 1 秒、スピーカーでは 2 秒で減衰）、`single` = ポーンだけ、`none` = 音なし（音はブザーかスピーカーが有効なときだけ） |
+| `chime.voice` | true | スピーカーで「午後3時をお知らせします」と予告してからピッ（音声クリップが入っているとき） |
 | `chime.visual` / `half_hour` | true / false | 光で知らせる（ピッで秒が点滅、正時に光の線）/ 30 分にも短く鳴らす |
 | `chime.quiet_from` / `quiet_to` | 22:00 / 07:00 | 音を鳴らさない時間（光はそのまま） |
+| `speaker.enabled` / `volume` | false / 70 | D6 のスピーカー（ファーム v4 以降）。有効にすると時報・アラーム・タイマーの音もスピーカーから鳴る。音量 0–100 |
+| `speaker.voice_dir` | なし（`/usr/lib/matrix-clock/voice`） | 音声クリップの置き場所 |
 | `transition.style` / `ms` | `random` / 600 | 画面切り替えの効果（`random` / `none` / `fade` / `gravity` / `crt` / `scan` / `dissolve` / `curtain` / `push_left` / `slide_up` / `slide_down`）と長さ |
 | `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
@@ -177,7 +182,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 
 - パネルのライブ表示（0.5 秒ごと）と、パネルに流すメッセージ
 - タイマー・ポモドーロ・アラームの操作。鳴っているときは「止める」「スヌーズ」
-- 表示（秒の出し方・コロン・日付・切り替え効果）、MCU 描画エンジン（階調・フェード時間）、明るさ（昼夜・手動固定・光センサー）、ブザー。保存すると `/etc/matrix-clock.json` に書き込む
+- 表示（秒の出し方・コロン・日付・切り替え効果）、MCU 描画エンジン（階調・フェード時間）、明るさ（昼夜・手動固定・光センサー）、ブザー、スピーカー（音量・時刻/天気の読み上げ）。保存すると `/etc/matrix-clock.json` に書き込む
 - 天気の場所: 地名で検索して候補から選び「保存」（緯度・経度の直接入力、この端末の位置も可）
 - 記録: NICT とのずれ（±遅延/2 の帯つき）、ルーター / インターネットの応答時間、Wi-Fi 電波強度のグラフ（1 時間〜7 日）と表
 
@@ -187,7 +192,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `GET /api/frame` | 今の表示（32 バイトの 16 進） |
 | `GET /api/ntp` / `GET /api/net` | 記録（グラフ用） |
 | `GET /api/settings` / `POST /api/settings` | 設定の取得 / 変更（`{"clock.seconds": "bar"}` のような平らなキー） |
-| `POST /api/cmd` | `{"cmd": "timer", "args": {"seconds": 300}}`（`pomodoro` / `pause` / `resume` / `cancel` / `dismiss` / `snooze` / `beep` / `chime` / `msg`） |
+| `POST /api/cmd` | `{"cmd": "timer", "args": {"seconds": 300}}`（`pomodoro` / `pause` / `resume` / `cancel` / `dismiss` / `snooze` / `beep` / `chime` / `msg` / `say`（`{"what": "time"}` か `"weather"`）/ `hush`） |
 | `GET /api/msg?text=...` | 文字列を流す（POST で `{"text": ...}` も可） |
 | `GET /api/geocode?q=...` | 地名検索（天気の場所選び用、Open-Meteo） |
 
@@ -209,11 +214,56 @@ ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --cmd "pomodoro 25 5"' 
 | `pomodoro [作業] [休憩] [長休憩] [何回ごと]` | 既定 25 / 5 / 15 / 4 分 |
 | `pause` / `resume` / `cancel` | 一時停止 / 再開 / 中止 |
 | `dismiss` / `snooze [分]` | 鳴っているのを止める / スヌーズ |
-| `beep` | ブザーのテスト |
-| `chime` | 時報を今すぐ流す（テスト） |
+| `beep` | ブザー（スピーカー有効ならスピーカー）のテスト |
+| `chime` | 時報を今すぐ流す（テスト。スピーカーなら予告の声から） |
+| `say time` / `say weather` | 時刻 / 天気を読み上げる（スピーカー） |
+| `hush` | 読み上げを止める |
 | `msg <文字列>` | 文字列を 1 回スクロール |
 
 アラームは設定ファイルの `alarms`（例: `[{"time": "07:30", "days": ["mon","tue","wed","thu","fri"], "label": "WAKE UP"}]`）か Web 画面で設定する。
+
+## 音声（スピーカーとずんだもん）
+
+ファーム v4 は D6（Timer4 の OC4D）から 46.9kHz の 10bit PWM で音を出す。Linux から μ-law 11kHz の音声を流し込むか、MCU 自身がサイン波を鳴らす（時報のピッ・ポーン）。
+
+### 配線
+
+```
+D6 ──[3.3kΩ]──┬──[1µF]──→ アンプの入力（L か R）
+              │
+            [10nF]
+              │
+GND ──────────┴──────────→ アンプの GND
+```
+
+- 3.3kΩ と 10nF で約 4.8kHz のローパス（PWM の搬送波を落とす）。1µF は直流カット
+- 出力は最大 5V p-p あるので、アンプのボリュームはかなり絞って使う（PAM8403 モジュールなどはボリューム付きが便利）
+- アンプは 5V と GND から給電。スピーカーは 4–8Ω、1–3W 程度
+
+`speaker.enabled` を true にすると（Web 画面の「スピーカー」）、時報・アラーム・タイマーの音がスピーカーのサイン波になる。
+
+### 声を作る（PC で 1 回だけ）
+
+時刻・気温・天気などの言葉を 170 個の短いクリップとして録っておき、本体がつなげてしゃべる。本体は録音を再生するだけなので、ネットも PC もいらない。
+
+1. PC で [VOICEVOX](https://voicevox.hiroshiba.jp/) を起動する（エンジンが `127.0.0.1:50021` で待ち受ける）
+2. クリップを作る（既定はずんだもん ノーマル。約 1.8MB、全部で 170 秒ほど）
+   ```
+   python tools/make_voice.py                 # → linux/voice/
+   python tools/make_voice.py --list          # 話者 ID の一覧
+   python tools/make_voice.py --speaker 2     # 四国めたん など
+   ```
+3. `sh linux/install.sh` で本体へ入れる（`linux/voice/` があれば一緒に送る）
+
+声のクリップはリポジトリには入れていない。使うときは VOICEVOX とキャラクターの利用規約に従い、公開する場合は「VOICEVOX:ずんだもん」のようにクレジットを書く（[ずんだもん](https://voicevox.hiroshiba.jp/product/zundamon/)）。
+
+しゃべる内容: 時報の予告「午後3時をお知らせします」（正午は「正午を…」）、`say time` で「ただいま 午後3時25分です」、`say weather` で「今日の天気は 雨、今の気温は 8度、最高気温 12度、最低気温 3度、降水確率 30パーセントです」。
+
+### しくみ
+
+- MCU: 11027Hz のタイマー割り込みで 512 バイトのリングバッファから 1 サンプルずつ PWM に出す。バッファが空になれば無音、またはサイン波（TONE）を作る
+- Linux: デーモンとは別のプロセス（`python -m matrixclock.audio`、リアルタイム優先度）が MCU の再生速度ぴったりに 48 サンプルずつ送る。先読みは約 36ms で、本体側の数十 ms の遅れでは途切れない
+- 実測: 15 秒の読み上げを描画の負荷をかけながら 4 回流して、途切れ・取りこぼし 0。CPU は再生中だけ約 15%
 
 ## LAN 向け NTP サーバー
 
@@ -287,7 +337,9 @@ python -m unittest discover -s linux/tests
 | `0x09` FX | → MCU | uint8 階調 on/off, uint16 点灯 ms, uint16 消灯 ms, uint16 基準 µs, uint8 フラグ（bit0 = サブピクセルスクロール） | エンジン設定（v3） |
 | `0x0A` TRANS | → MCU | uint8 効果, uint16 ms, uint8 行マスク, [4 バイト 列マスク] | 今の表示から次に届く内容へ切り替える（v3）。効果: 1 fade, 2 slide_up, 3 slide_down, 4 push_left, 5 dissolve, 6 scan, 7 gravity, 8 crt, 9 curtain |
 | `0x0B` SCROLL | → MCU | int16 速度（px/秒 × 16）, uint16 位置（1/256 px）, 最大 64 列 | 画面の列 x に窓の列 x + 位置 + 速度 × 経過時間 を表示（v3） |
-| `0x84` STATUS | ← MCU | 17 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit）, 描画 fps, 階調 on/off, 直近 1 秒で最も遅いフレームの描画時間 µs |
+| `0x0C` AUDIO | → MCU | μ-law 8bit のサンプル（最大 255。空 = 停止してバッファを捨てる） | スピーカーの再生バッファへ（v4、11027Hz。入りきらないパケットはまるごと捨てる） |
+| `0x0D` TONE | → MCU | uint16 周波数 Hz, uint16 長さ ms, uint8 音量（0–255）, uint8 フラグ（bit0 = 減衰） | スピーカーでサイン波（v4。再生バッファが空のとき鳴る） |
+| `0x84` STATUS | ← MCU | 23 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit）, 描画 fps, 階調 on/off, 直近 1 秒で最も遅いフレームの描画時間 µs, 再生バッファが空になった回数, 捨てた音声パケット数, 未使用のスタック（バイト） |
 
 ## ロードマップ
 
@@ -301,6 +353,7 @@ python -m unittest discover -s linux/tests
 - [x] LAN 向け NTP サーバー
 - [ ] NTP 未同期時の表示
 - [x] MCU 描画エンジン（8 段階の明るさ・フェード・140fps の切り替えとスクロール）
+- [x] スピーカー（PWM 音声・サイン波の時報・ずんだもんの読み上げ）
 
 ## ライセンス
 

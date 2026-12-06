@@ -1,3 +1,4 @@
 .pio/
 __pycache__/
 *.pyc
+linux/voice/

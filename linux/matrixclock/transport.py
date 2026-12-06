@@ -34,6 +34,12 @@ class SerialTTY(Transport):
         attrs[6][termios.VTIME] = 0
         termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
         termios.tcflush(self.fd, termios.TCIOFLUSH)
+        # blocking writes: one write() of a packet is atomic in the tty layer, so the
+        # speaker process (audio.py) can write to the same port without splitting packets;
+        # reads still return at once (VMIN = VTIME = 0)
+        import fcntl
+        fcntl.fcntl(self.fd, fcntl.F_SETFL, fcntl.fcntl(self.fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        self.path = path
 
     def write(self, data):
         data = bytes(data)
@@ -42,7 +48,7 @@ class SerialTTY(Transport):
                 n = os.write(self.fd, data)
                 data = data[n:]
             except OSError as e:
-                if e.errno != 11:  # EAGAIN
+                if e.errno not in (4, 11):  # EINTR, EAGAIN
                     raise
 
     def read(self):

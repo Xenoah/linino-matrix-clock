@@ -15,7 +15,7 @@ import struct
 import threading
 import time
 
-from . import chime, protocol
+from . import audio, chime, protocol, voice
 from .canvas import Canvas
 from .compat import ascii_only
 from .font import BIG3, BIG4, BIG_COLON, FONT
@@ -55,6 +55,11 @@ DEFAULTS = {
     'alarms': [],                    # [{"time": "07:30", "days": ["mon", ...], "enabled": true, "label": "ALARM"}]
     'ring': {'alarm': 60, 'timer': 20, 'pomodoro': 4},   # seconds the display flashes
     'buzzer': {'enabled': False, 'hz': 2000},           # piezo on the MCU (MC_BUZZER_PIN, D5)
+    'speaker': {                     # amp + speaker on D6 (firmware v4+): tones and recorded speech
+        'enabled': False,
+        'volume': 70,                # 0-100
+        'voice_dir': None,           # clips from tools/make_voice.py; default <install dir>/voice
+    },
     'chime': dict(chime.DEFAULTS),   # hourly time signal (時報), see chime.py
     'transition': {'style': 'random', 'ms': 600},      # random | none | fade | gravity | crt | scan | ...
     'engine': {                      # MCU rendering engine (firmware v3+)
@@ -142,7 +147,20 @@ class ClockApp(object):
         self.chime_events = []      # [(time, 'pip' | 'hour' | 'half')], sorted
         self.chime_second = None    # last whole second checked for the time signal
         self.flash_until = 0        # seconds blink (time-signal pip) until this time
+        self.wlock = threading.Lock()   # the audio thread writes too
+        sp = cfg.get('speaker') or {}
+        self.voice = voice.Library(sp.get('voice_dir') or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'voice'))
+        if getattr(transport, 'path', None):        # the board's tty: stream from a separate process
+            self.player = audio.ProcPlayer(transport.path, start=bool(sp.get('enabled')))
+        else:
+            self.player = audio.Player(self.send)
         transitions.warm_up()
+
+    def send(self, data):
+        if data:
+            with self.wlock:
+                self.t.write(data)
 
     def command(self, cmd, args=None):
         """Run a control command (from the web API or the command file). Returns a result dict."""
@@ -159,17 +177,35 @@ class ClockApp(object):
         elif cmd == 'snooze':
             tm.snooze(int(a.get('minutes', 5)))
         elif cmd == 'chime':                     # play the time signal now (test)
-            self.chime_events = chime.sequence(self.now())
+            now = self.now()
+            lead = 0.0
+            if self.voice_ok():                  # announce the nearest hour first
+                names = voice.chime_phrase(time.localtime(now + 1800).tm_hour)
+                self.speak(names)
+                lead = self.voice.seconds(names) + 0.6
+            self.chime_events = chime.sequence(now + lead)
         elif cmd == 'beep':
-            bz = self.cfg['buzzer']
-            self.t.write(protocol.buzz(a.get('hz', bz['hz']), a.get('ms', 300)))
+            self.send(self.beep(a.get('hz', self.cfg['buzzer']['hz']), a.get('ms', 300)) or b'')
+        elif cmd == 'say':
+            what = a.get('what', 'time')
+            names = self.say_names(what)
+            if not self.audio_ok():
+                raise ValueError('speaker off or firmware < v%d' % protocol.AUDIO_FW)
+            if not self.voice.available():
+                raise ValueError('no voice clips installed (tools/make_voice.py)')
+            if not names:
+                raise ValueError('nothing to say for %r' % what)
+            self.speak(names)
+            return {'say': names, 'seconds': round(self.voice.seconds(names), 2)}
+        elif cmd == 'hush':
+            self.player.stop()
         else:
             raise ValueError('unknown command %r' % cmd)
         return tm.status()
 
     def text_command(self, line):
         """'timer 300 TEA' | 'pomodoro 25 5' | 'pause' | 'resume' | 'cancel' | 'dismiss' |
-        'snooze 5' | 'beep' | 'chime' | 'msg HELLO'"""
+        'snooze 5' | 'beep' | 'chime' | 'say time' | 'say weather' | 'hush' | 'msg HELLO'"""
         parts = line.strip().split(None, 1)
         if not parts:
             return None
@@ -184,6 +220,8 @@ class ClockApp(object):
             return self.command('pomodoro', dict(zip(keys, [int(w) for w in words])))
         if cmd == 'snooze':
             return self.command('snooze', {'minutes': int(words[0]) if words else 5})
+        if cmd == 'say':
+            return self.command('say', {'what': words[0] if words else 'time'})
         return self.command(cmd)
 
     def net_changed(self, online, sample, downtime):
@@ -452,21 +490,69 @@ class ClockApp(object):
         return out
 
     def chime_fire(self, kind, now):
-        ch, bz = self.cfg['chime'], self.cfg['buzzer']
+        ch = self.cfg['chime']
         quiet = chime.in_window(time.localtime(now), ch['quiet_from'], ch['quiet_to'])
-        sound = ch['sound'] != 'none' and bz['enabled'] and not quiet and not self.timers.ringing
+        sound = ch['sound'] != 'none' and not quiet and not self.timers.ringing
         out = b''
-        if kind == 'pip':
+        if kind == 'announce':                        # hh:59:50: speak so that it ends before the pips
+            if sound and ch.get('voice') and self.voice_ok():
+                names = voice.chime_phrase(time.localtime(now + 30).tm_hour)
+                pips = int(now) + 7                   # hh:59:57
+                start = max(now, pips - 0.5 - self.voice.seconds(names))
+                self.chime_events.append((start, 'speak'))
+                self.chime_events.sort()
+        elif kind == 'speak':
+            if sound:
+                self.speak(voice.chime_phrase(time.localtime(now + 30).tm_hour))
+        elif kind == 'pip':
             if sound and ch['sound'] == 'pips':
-                out += protocol.buzz(*chime.PIP)
+                out += self.beep(*chime.PIP) or b''
             if ch['visual']:
                 self.flash_until = now + 0.15
         else:
             if sound:
-                out += protocol.buzz(*(chime.HOUR if kind == 'hour' else chime.HALF))
+                if kind == 'hour':
+                    out += self.beep(*chime.HOUR, long_tone=chime.HOUR_SPEAKER) or b''
+                else:
+                    out += self.beep(*chime.HALF) or b''
             if ch['visual']:
                 self.flourish(now, 'scan', 900 if kind == 'hour' else 600)
         return out
+
+    # ------------------------------------------------------------ sound
+    def audio_ok(self):
+        return bool(self.cfg['speaker'].get('enabled')) and self.mcu_fw() >= protocol.AUDIO_FW
+
+    def voice_ok(self):
+        return self.audio_ok() and self.voice.available()
+
+    def beep(self, hz, ms, long_tone=None):
+        """Tone packet: a sine on the speaker if there is one, else the piezo; None if neither.
+        long_tone = (hz, ms) to use on the speaker instead (a longer, fading 'poon')."""
+        if self.audio_ok():
+            vol = int(self.cfg['speaker'].get('volume', 70) * 2.55)
+            if long_tone:
+                return protocol.tone(long_tone[0], long_tone[1], vol, fade=True)
+            return protocol.tone(hz, ms, vol)
+        if self.cfg['buzzer']['enabled']:
+            return protocol.buzz(hz, ms)
+        return None
+
+    def speak(self, names):
+        data = self.voice.build(names)
+        if data:
+            self.player.play(data, self.cfg['speaker'].get('volume', 70))
+        return bool(data)
+
+    def say_names(self, what):
+        now = self.now()
+        if what == 'time':
+            lt = time.localtime(now)
+            return voice.time_phrase(lt.tm_hour, lt.tm_min)
+        if what == 'weather':
+            w = self.weather.current(now) if self.weather else None
+            return voice.weather_phrase(w) if w else []
+        raise ValueError('say what? (time | weather)')
 
     def flourish(self, now, name, ms):
         """Run a transition from what is shown into the same screen (a light sweeping across)."""
@@ -573,11 +659,10 @@ class ClockApp(object):
         out = self.chime_tick(now)
         frame = self.render(now).to_bytes()
         r = self.timers.ringing
-        bz = self.cfg['buzzer']
-        if r and bz['enabled']:
+        if r:
             slot = int((now - r['start']) * 2)
             if slot != self.beep_slot and slot % 2 == 0:   # beep at the start of every second
-                out += protocol.buzz(bz['hz'], 180)
+                out += self.beep(self.cfg['buzzer']['hz'], 180) or b''
             self.beep_slot = slot
         else:
             self.beep_slot = None
@@ -603,8 +688,7 @@ class ClockApp(object):
         if now - self.last_ping > ping_every:      # LDR value + MCU health for the web UI
             out += protocol.ping()
             self.last_ping = now
-        if out:
-            self.t.write(out)
+        self.send(out)
         self.poll_replies()
 
     def run(self, duration=None):

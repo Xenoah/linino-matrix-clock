@@ -13,20 +13,36 @@ CMD_GRAY = 0x08     # firmware v3+: 4-bit grayscale frame
 CMD_FX = 0x09       # firmware v3+: grayscale on/off, fade-in / fade-out, plane slot length
 CMD_TRANS = 0x0A    # firmware v3+: animate the next content on the MCU
 CMD_SCROLL = 0x0B   # firmware v3+: smooth sub-pixel scrolling on the MCU
+CMD_AUDIO = 0x0C    # firmware v4+: mu-law samples for the speaker on D6 (empty = stop)
+CMD_TONE = 0x0D     # firmware v4+: sine tone on the speaker
 CMD_STATUS = 0x84
 
 ENGINE_FW = 3       # first firmware with the MCU rendering engine
+AUDIO_FW = 4        # first firmware with the speaker output
 # MCU transition effects (firmware/src/main.cpp FX_*)
 EFFECTS = {'fade': 1, 'slide_up': 2, 'slide_down': 3, 'push_left': 4, 'dissolve': 5,
            'scan': 6, 'gravity': 7, 'crt': 8, 'curtain': 9}
 SCROLL_MAX = 64     # columns in one scroll window
 
 
-def crc8(data, crc=0):
-    for b in bytearray(data):
-        crc ^= b
+def _crc_table():
+    t = []
+    for i in range(256):
+        c = i
         for _ in range(8):
-            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+            c = ((c << 1) ^ 0x07) & 0xFF if c & 0x80 else (c << 1) & 0xFF
+        t.append(c)
+    return t
+
+
+_CRC = _crc_table()
+
+
+def crc8(data, crc=0):
+    """CRC-8 (poly 0x07), table driven: the speaker stream needs ~11 KB/s on a 400 MHz MIPS."""
+    t = _CRC
+    for b in bytearray(data):
+        crc = t[crc ^ b]
     return crc
 
 
@@ -106,6 +122,17 @@ def scroll(columns, offset256, speed):
                                           max(0, min(65535, int(offset256)))) + cols)
 
 
+def audio(samples):
+    """mu-law samples (at most 255) for the MCU's speaker buffer; empty = stop and flush."""
+    return packet(CMD_AUDIO, bytearray(samples)[:255])
+
+
+def tone(hz, ms, volume=200, fade=False):
+    """Sine tone on the speaker: volume 0..255, fade = decay to silence over `ms`."""
+    return packet(CMD_TONE, struct.pack('<HHBB', max(0, min(65535, int(hz))), max(0, min(65535, int(ms))),
+                                        max(0, min(255, int(volume))), 1 if fade else 0))
+
+
 class ReplyParser(object):
     """Incremental parser for packets coming back from the MCU."""
 
@@ -143,4 +170,7 @@ def parse_status(payload):
         'fps': p[12] | p[13] << 8 if len(p) >= 14 else None,
         'gray': bool(p[14]) if len(p) >= 15 else None,
         'render_us': p[15] | p[16] << 8 if len(p) >= 17 else None,   # slowest MCU frame in the last second
+        'underruns': p[17] | p[18] << 8 if len(p) >= 21 else None,   # speaker buffer ran dry
+        'audio_drops': p[19] | p[20] << 8 if len(p) >= 21 else None,  # sound packet did not fit
+        'ram_free': p[21] | p[22] << 8 if len(p) >= 23 else None,     # stack never reached this much RAM
     }

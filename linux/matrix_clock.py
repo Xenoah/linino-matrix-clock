@@ -7,6 +7,8 @@
   python matrix_clock.py --port sim           # terminal simulator, no hardware
   python matrix_clock.py --port sim --fake-time "2026-12-06 11:59:50"
   python matrix_clock.py --port /dev/ttyATH0 --test 0    # show the module-order test pattern
+  python matrix_clock.py --ntp-check          # measure the clock against NICT once and record it
+  python matrix_clock.py --ntp-report         # statistics of the recorded NTP checks
 """
 from __future__ import absolute_import, print_function
 import argparse
@@ -16,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from matrixclock import protocol  # noqa: E402
+from matrixclock import ntpcheck, protocol  # noqa: E402
 from matrixclock.app import ClockApp, load_config  # noqa: E402
 from matrixclock.transport import open_transport  # noqa: E402
 
@@ -31,9 +33,18 @@ def main():
     ap.add_argument('--fake-time', help='start the clock at "YYYY-MM-DD HH:MM:SS" (simulation)')
     ap.add_argument('--speed', type=float, default=1.0, help='fake-time speed multiplier')
     ap.add_argument('--test', type=int, help='send a test pattern (0=module order, 1=all on, 2=checker) and exit')
+    ap.add_argument('--ntp-check', action='store_true', help='measure the clock against NICT once, record and print it')
+    ap.add_argument('--ntp-report', action='store_true', help='print statistics of the recorded NTP checks')
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    ncfg = ntpcheck.config_from(cfg)
+    if args.ntp_check:
+        print(ntpcheck.format_line(ntpcheck.record(ncfg, ntpcheck.check(ncfg))))
+        return
+    if args.ntp_report:
+        ntpcheck.report(ncfg)
+        return
     for key in ('port', 'baud', 'fps'):
         if getattr(args, key):
             cfg[key] = getattr(args, key)
@@ -53,6 +64,8 @@ def main():
         clock = lambda: t0 + (time.time() - real0) * args.speed  # noqa: E731
 
     app = ClockApp(t, cfg, clock)
+    if ncfg['enabled'] and cfg['port'] not in ('sim', 'null') and not args.fake_time:
+        ntpcheck.NtpMonitor(ncfg).start()
 
     def stop(*_):
         raise SystemExit(0)

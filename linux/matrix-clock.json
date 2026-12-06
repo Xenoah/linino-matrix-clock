@@ -7,7 +7,7 @@
     "hour24": true,
     "leading_zero": true,
     "colon": "blink",
-    "seconds": "bar",
+    "seconds": "digits",
     "roll_ms": 350
   },
   "date": {
@@ -24,5 +24,12 @@
     "night_from": "22:00",
     "night_to": "07:00",
     "ldr": {"enabled": false, "dark": 80, "bright": 700}
+  },
+  "ntp_check": {
+    "enabled": true,
+    "interval": 600,
+    "primary": ["ntp.nict.jp"],
+    "backup": ["ntp.jst.mfeed.ad.jp", "time.cloudflare.com", "time.google.com"],
+    "log": "/tmp/matrix-clock/ntp.log"
   }
 }

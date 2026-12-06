@@ -10,11 +10,12 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 ## 特長
 
 - **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（イーズアウト、350ms）
-- **秒バー**: 最下段 1 行に秒の進みを滑らかに表示（bar / dot / none）
+- **HH:MM:SS 全高表示**: 8 ドット高の数字で時・分・秒まで表示（時分は幅 4、秒は幅 3）。`clock.seconds` を `bar` / `dot` / `none` にすると HH:MM + 最下段の秒バー表示
 - **30fps 描画**: 変化したフレームだけ送信、1 秒ごとにキープアライブ
 - **日付スクロール**: 毎分 30 秒に日付を流す（書式は `strftime`）
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
 - **起動時に IP 表示**
+- **時刻精度の監視**: 10 分ごとに NICT（日本標準時）へ NTP で問い合わせ、本体の時計とのずれを評価して記録（NICT が応答しないときは予備サーバーへ）
 - **明るさ制御**: 昼夜スケジュール、または A0 の光センサー（CdS）で自動調光
 - **フォールバック時計**: Linux 側が止まっても MCU が最後の時刻同期から時計を表示し続ける（3 秒で切替）
 - **PC から直接駆動**: MCU は USB シリアルでも同じプロトコルを受けるので、Linux なしでも PC から表示できる
@@ -124,13 +125,39 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `fps` | 30 | 描画レート |
 | `clock.hour24` / `leading_zero` | true / true | 24 時間表記・先頭 0 |
 | `clock.colon` | `blink` | `blink` / `on` |
-| `clock.seconds` | `bar` | 最下段の秒表示 `bar` / `dot` / `none` |
+| `clock.seconds` | `digits` | `digits` = HH:MM:SS を全高で表示。`bar` / `dot` / `none` = HH:MM（5x7）+ 最下段の秒表示 |
 | `clock.roll_ms` | 350 | 数字のローリング時間（0 で無効） |
 | `date.enabled` / `at_second` / `format` | true / 30 / `%a %m/%d` | 日付スクロール |
 | `scroll_speed` | 28 | スクロール速度（px/秒） |
 | `brightness.day` / `night` | 6 / 0 | 0–15 |
 | `brightness.night_from` / `night_to` | 22:00 / 07:00 | 夜間 |
 | `brightness.ldr.enabled` | false | A0 の光センサーで自動調光（`dark`/`bright` は ADC 値） |
+| `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
+| `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
+| `ntp_check.log` | `/tmp/matrix-clock/ntp.log` | 1 回 1 行の記録（RAM 上なので再起動で消える） |
+
+## 時刻精度の監視（NICT）
+
+時計デーモンが 10 分ごとに `ntp.nict.jp` へ SNTP で問い合わせる（起動 30 秒後に初回）。
+1 回につき 4 回測って往復遅延が最小のものを採用し、次を記録する。時計の補正は OpenWrt の `ntpd` に任せ、ここでは測るだけ。
+
+| 項目 | 意味 |
+|---|---|
+| offset | サーバー時刻 − 本体時刻（+ なら本体が遅れている）。真の値は ±delay/2 の範囲 |
+| delay | ネットワーク往復時間 |
+| jitter | 4 回の測定のばらつき |
+| drift | 前回からの進み（+）・遅れ（−）の速さ [ppm] |
+| 評価 | excellent ≤ 10ms < good ≤ 50ms < fair ≤ 200ms < poor |
+
+```
+ssh linino 'tail /tmp/matrix-clock/ntp.log'                                   # 記録
+ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --ntp-report'         # 1h / 24h / 全体の統計
+ssh linino 'python /usr/lib/matrix-clock/matrix_clock.py --ntp-check'          # 今すぐ 1 回測る
+```
+
+```
+2026-12-06 13:55:28  excellent offset    -8.03 ms (+-20.1)  delay  40.25 ms  jitter  2.30 ms  st1  ntp.nict.jp 133.243.238.243
+```
 
 ## 開発
 
@@ -164,7 +191,8 @@ python -m unittest discover -s linux/tests
 
 - [x] MAX7219 実機での表示確認と向きの既定値調整
 - [ ] Web 設定画面（スマホから表示内容・明るさ・メッセージ）
-- [ ] 8 ドット高の大きい数字フォント、表示レイアウトの追加
+- [x] 8 ドット高の大きい数字フォント（HH:MM:SS）
+- [ ] 表示レイアウトの追加（曜日・気温など）
 - [ ] 天気・気温（HTTPS が使えない旧 Python のため取得方法を検討）
 - [ ] アラーム（ブザーを PWM ピンへ）
 - [ ] NTP 未同期時の表示

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Clock renderer + main loop. Renders every frame on Linux and streams it to the MCU."""
 from __future__ import absolute_import, division, print_function
+import copy
 import json
 import os
 import socket
@@ -9,7 +10,7 @@ import time
 
 from . import protocol
 from .canvas import Canvas
-from .font import FONT
+from .font import BIG3, BIG4, BIG_COLON, FONT
 
 DEFAULTS = {
     'port': '/dev/ttyATH0',
@@ -20,7 +21,8 @@ DEFAULTS = {
         'hour24': True,
         'leading_zero': True,
         'colon': 'blink',            # blink | on
-        'seconds': 'bar',            # bar | dot | none (bottom row)
+        'seconds': 'digits',         # digits = HH:MM:SS in full-height digits;
+                                     # bar | dot | none = HH:MM + bottom-row seconds
         'roll_ms': 350,              # rolling-digit animation length, 0 = off
     },
     'date': {
@@ -42,7 +44,7 @@ DEFAULTS = {
 
 
 def merge(base, over):
-    out = dict(base)
+    out = copy.deepcopy(base)
     for k, v in (over or {}).items():
         out[k] = merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
     return out
@@ -95,14 +97,27 @@ class ClockApp(object):
         self.parser = protocol.ReplyParser()
 
     # ------------------------------------------------------------ rendering
+    def hms(self):
+        return self.cfg['clock']['seconds'] == 'digits'
+
     def digit_layout(self):
+        """([(x, font, width) per digit], [colon x], colon bits, row clip)"""
+        if self.hms():
+            # [4][1][4] [1][:][1] [4][1][4] [1][:][1] [3][1][3] = 31 columns
+            b = (self.w - 31) // 2
+            xs = [(b, BIG4), (b + 5, BIG4), (b + 12, BIG4), (b + 17, BIG4), (b + 24, BIG3), (b + 28, BIG3)]
+            return xs, [b + 10, b + 22], BIG_COLON, (0, 8)
         base = (self.w - 27) // 2
-        return [base, base + 6, base + 16, base + 22], base + 13
+        xs = [(base, FONT), (base + 6, FONT), (base + 16, FONT), (base + 22, FONT)]
+        clip = (0, 7) if self.cfg['clock']['seconds'] != 'none' else (0, 8)
+        return xs, [base + 13], 0x14, clip
 
     def clock_digits(self, lt):
         c = self.cfg['clock']
         h = lt.tm_hour if c['hour24'] else (lt.tm_hour % 12 or 12)
         s = '%02d%02d' % (h, lt.tm_min)
+        if self.hms():
+            s += '%02d' % lt.tm_sec
         if not c['leading_zero'] and s[0] == '0':
             s = ' ' + s[1:]
         return s
@@ -112,26 +127,27 @@ class ClockApp(object):
         lt = time.localtime(now)
         frac = now - int(now)
         digits = self.clock_digits(lt)
-        if self.digits is None:
+        if self.digits is None or len(self.digits) != len(digits):
             self.digits = digits
+            self.rolls = {}
         roll_s = c['roll_ms'] / 1000.0
-        for i in range(4):
+        for i in range(len(digits)):
             if digits[i] != self.digits[i] and roll_s > 0:
                 self.rolls[i] = (self.digits[i], digits[i], now)
         self.digits = digits
-        clip = (0, 7) if c['seconds'] != 'none' else (0, 8)
-        xs, colon_x = self.digit_layout()
-        for i, x in enumerate(xs):
+        xs, colons, colon_bits, clip = self.digit_layout()
+        for i, (x, font) in enumerate(xs):
             r = self.rolls.get(i)
             if r and now - r[2] < roll_s:
                 off = int(round(ease_out((now - r[2]) / roll_s) * 8))
-                cv.draw_glyph(x, FONT[r[0]], -off, clip)
-                cv.draw_glyph(x, FONT[r[1]], 8 - off, clip)
+                cv.draw_glyph(x, font[r[0]], -off, clip)
+                cv.draw_glyph(x, font[r[1]], 8 - off, clip)
             else:
                 self.rolls.pop(i, None)
-                cv.draw_glyph(x, FONT[digits[i]], 0, clip)
+                cv.draw_glyph(x, font[digits[i]], 0, clip)
         if c['colon'] == 'on' or frac < 0.5:
-            cv.blit_column(colon_x, 0x14, 0, clip)
+            for x in colons:
+                cv.blit_column(x, colon_bits, 0, clip)
         sec = lt.tm_sec + frac
         if c['seconds'] == 'bar':
             cv.hline(0, int(sec * self.w / 60.0), 7)

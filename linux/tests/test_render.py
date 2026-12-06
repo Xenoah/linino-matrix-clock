@@ -168,7 +168,7 @@ class ClockRenderTest(unittest.TestCase):
         app.tick()
         sent = b''.join(app.t.sent)
         cmds = [c for c, _ in protocol.ReplyParser().feed(sent)]
-        self.assertEqual(cmds, [protocol.CMD_TIME, protocol.CMD_BRIGHT, protocol.CMD_FRAME])
+        self.assertEqual(cmds, [protocol.CMD_TIME, protocol.CMD_BRIGHT, protocol.CMD_FRAME, protocol.CMD_PING])
         n = len(app.t.sent)
         app.tick()                       # same frame, < 1 s later -> nothing sent
         self.assertEqual(len(app.t.sent), n)

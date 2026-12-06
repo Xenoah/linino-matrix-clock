@@ -20,7 +20,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from matrixclock import netmon, ntpcheck, protocol, weather  # noqa: E402
+from matrixclock import netmon, ntpcheck, protocol, weather, web  # noqa: E402
 from matrixclock.app import ClockApp, load_config  # noqa: E402
 from matrixclock.transport import open_transport  # noqa: E402
 
@@ -37,6 +37,7 @@ def main():
     ap.add_argument('--test', type=int, help='send a test pattern (0=module order, 1=all on, 2=checker) and exit')
     ap.add_argument('--ntp-check', action='store_true', help='measure the clock against NICT once, record and print it')
     ap.add_argument('--ntp-report', action='store_true', help='print statistics of the recorded NTP checks')
+    ap.add_argument('--web-port', type=int, help='serve the web UI on this port (also in sim mode)')
     ap.add_argument('--cmd', help='send a command to the running daemon, e.g. "timer 300" or "pomodoro 25 5"')
     args = ap.parse_args()
 
@@ -75,13 +76,19 @@ def main():
     if live and ncfg['enabled']:
         ntpcheck.NtpMonitor(ncfg).start()
     wcfg = weather.config_from(cfg)
-    if live and wcfg['enabled']:
+    if live:                                    # always running; it honours weather.enabled
         app.weather = weather.Weather(wcfg)
         app.weather.start()
     mcfg = netmon.config_from(cfg)
     if live and mcfg['enabled'] and os.name != 'nt':
         app.netmon = netmon.NetMonitor(mcfg, on_change=app.net_changed)
         app.netmon.start()
+    hcfg = web.config_from(cfg)
+    if args.web_port:
+        hcfg['port'] = args.web_port
+    if hcfg['enabled'] and (live or args.web_port):
+        path = args.config if args.config and args.config != 'none' else None
+        web.start(web.Api(app, path, ncfg), hcfg)
 
     def stop(*_):
         raise SystemExit(0)

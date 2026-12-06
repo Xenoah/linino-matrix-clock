@@ -16,6 +16,8 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 - **ネットワーク監視**: 1 分ごとにルーター・インターネット（1.1.1.1 / 8.8.8.8）への ping、DNS、Wi-Fi 電波強度を記録。インターネットが 2 回続けて落ちたら右上のドットが点滅し `NET DOWN`、戻ったら `NET OK (down N min)` を流す
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
 - **タイマー / ポモドーロ / アラーム**: カウントダウン（`T 05:00`）、ポモドーロ（作業 W / 休憩 B を自動で切り替え）、曜日指定の毎日アラーム。鳴ると表示が反転点滅し、ブザー（任意）も鳴る
+- **Web 画面（スマホ対応）**: `http://linino.local:8080/` でパネルのライブ表示、メッセージ送信、タイマー・ポモドーロ・アラーム、表示・明るさ・ブザー・天気の設定、時刻のずれとネットワークのグラフ
+- **通知 API**: `curl "http://linino.local:8080/api/msg?text=BUILD%20OK"` でパネルに流せる（CI・Home Assistant などから）
 - **起動時に IP 表示**
 - **時刻精度の監視**: 10 分ごとに NICT（日本標準時）へ NTP で問い合わせ、本体の時計とのずれを評価して記録（NICT が応答しないときは予備サーバーへ）
 - **明るさ制御**: 昼夜スケジュール、または A0 の光センサー（CdS）で自動調光
@@ -138,9 +140,31 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `weather.latitude` / `longitude` / `name` | 東京 | 天気を取る場所（Web 画面からも変更可） |
 | `weather.enabled` | true | 天気の取得と表示 |
 | `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
+| `web.port` / `token` | 8080 / なし | Web 画面と API |
 | `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
 | `ntp_check.log` | `/tmp/matrix-clock/ntp.log` | 1 回 1 行の記録（RAM 上なので再起動で消える） |
+
+## Web 画面と API
+
+ブラウザで `http://linino.local:8080/` を開く（ポート 80 は LuCI が使っている）。
+
+- パネルのライブ表示（0.5 秒ごと）と、パネルに流すメッセージ
+- タイマー・ポモドーロ・アラームの操作。鳴っているときは「止める」「スヌーズ」
+- 表示（秒の出し方・コロン・日付）、明るさ（昼夜・手動固定・光センサー）、ブザー、天気の場所。保存すると `/etc/matrix-clock.json` に書き込む
+- 記録: NICT とのずれ（±遅延/2 の帯つき）、ルーター / インターネットの応答時間、Wi-Fi 電波強度のグラフ（1 時間〜7 日）と表
+
+| API | 内容 |
+|---|---|
+| `GET /api/status` | 時刻・タイマー・天気・ネットワーク・NTP・MCU の状態 |
+| `GET /api/frame` | 今の表示（32 バイトの 16 進） |
+| `GET /api/ntp` / `GET /api/net` | 記録（グラフ用） |
+| `GET /api/settings` / `POST /api/settings` | 設定の取得 / 変更（`{"clock.seconds": "bar"}` のような平らなキー） |
+| `POST /api/cmd` | `{"cmd": "timer", "args": {"seconds": 300}}`（`pomodoro` / `pause` / `resume` / `cancel` / `dismiss` / `snooze` / `beep` / `msg`） |
+| `GET /api/msg?text=...` | 文字列を流す（POST で `{"text": ...}` も可） |
+
+LAN 内の誰でも操作できる。制限したいときは設定に `"web": {"token": "好きな文字列"}` を入れると、`?token=...` か `X-Token` ヘッダーが必要になる（Web 画面は `http://linino.local:8080/?token=...` で開く）。
+Web 画面を開いている間はライブ表示の取得で CPU 使用率が上がる（約 30% → 45%）。
 
 ## タイマー・アラームの操作
 
@@ -217,7 +241,7 @@ python -m unittest discover -s linux/tests
 ## ロードマップ
 
 - [x] MAX7219 実機での表示確認と向きの既定値調整
-- [ ] Web 設定画面（スマホから表示内容・明るさ・メッセージ）
+- [x] Web 設定画面と通知 API
 - [x] 8 ドット高の大きい数字フォント（HH:MM:SS）
 - [ ] 表示レイアウトの追加（曜日・気温など）
 - [x] 天気・気温（Open-Meteo を HTTP で取得）

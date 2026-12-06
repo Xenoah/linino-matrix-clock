@@ -104,6 +104,7 @@ class ClockApp(object):
         self.parser = protocol.ReplyParser()
         self.timers = Timers(cfg, clock)
         self.alerts = set()         # e.g. {'net'} -> status dot in the top-right corner
+        self.mcu = None             # last STATUS reply from the MCU
         self.weather = None         # weather.Weather thread (optional)
         self.netmon = None          # netmon.NetMonitor thread (optional)
         self.beep_slot = None
@@ -367,6 +368,8 @@ class ClockApp(object):
                 st = protocol.parse_status(payload)
                 if st:
                     self.ldr = st['ldr']
+                    st['time'] = time.time()
+                    self.mcu = st
 
     def tick(self):
         now = self.now()
@@ -395,7 +398,8 @@ class ClockApp(object):
             out += protocol.frame(frame)
             self.last_frame = frame
             self.last_send = now
-        if self.cfg['brightness']['ldr']['enabled'] and now - self.last_ping > 2:
+        ping_every = 2 if self.cfg['brightness']['ldr']['enabled'] else 5
+        if now - self.last_ping > ping_every:      # LDR value + MCU health for the web UI
             out += protocol.ping()
             self.last_ping = now
         if out:

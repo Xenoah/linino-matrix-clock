@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linino Matrix Clock</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f4f4f2; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+  --border: rgba(11,11,11,0.10); --grid: #e7e7e7; --axis: #c2c2c2;
+  --series-1: #257de0; --series-2: #f47230;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --accent: #257de0; --input: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #101010; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --border: rgba(255,255,255,0.10); --grid: #303030; --axis: #474747;
+    --series-1: #338ced; --series-2: #e76624; --accent: #338ced; --input: #222222;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text-primary);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; }
+header { display: flex; align-items: baseline; gap: 12px; padding: 16px 20px 4px; flex-wrap: wrap; }
+header h1 { font-size: 18px; margin: 0; }
+header .sub { color: var(--text-secondary); font-size: 13px; }
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; padding: 12px 20px 28px; }
+section { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+section.wide { grid-column: 1 / -1; }
+h2 { font-size: 15px; margin: 0 0 10px; }
+h3 { font-size: 13px; margin: 14px 0 6px; color: var(--text-secondary); font-weight: 600; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
+label { color: var(--text-secondary); font-size: 13px; }
+input, select, button { font: inherit; color: var(--text-primary); background: var(--input);
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
+input[type=number] { width: 84px; }
+input[type=time] { width: 110px; }
+input[type=range] { padding: 0; }
+input[type=checkbox] { width: 16px; height: 16px; padding: 0; }
+button { cursor: pointer; }
+button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+button:disabled { opacity: .5; cursor: default; }
+.muted { color: var(--text-secondary); font-size: 13px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+.tile { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.tile .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.tile .k { color: var(--text-secondary); font-size: 12px; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.status::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--st, var(--axis)); }
+.status.good { --st: var(--good); } .status.warning { --st: var(--warning); }
+.status.serious { --st: var(--serious); } .status.critical { --st: var(--critical); }
+#panel { width: 100%; max-width: 640px; aspect-ratio: 4 / 1; background: #0b0b0b; border-radius: 10px; display: block; }
+#ring { display: none; background: var(--critical); color: #fff; border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; }
+#ring.on { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#ring button { background: #fff; color: #191919; }
+.big { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 1px; }
+.chart { position: relative; width: 100%; }
+.chart svg { display: block; width: 100%; height: 190px; }
+.chart .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.12); display: none; white-space: nowrap; }
+.tip .t { color: var(--text-secondary); margin-bottom: 2px; }
+.tip .r { display: flex; align-items: center; gap: 6px; }
+.tip .r b { font-variant-numeric: tabular-nums; }
+.tip .key { width: 12px; height: 2px; border-radius: 1px; }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-primary); margin: 2px 0 4px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; background: transparent; }
+.seg button.on { background: var(--accent); color: #fff; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+.scroll { max-height: 260px; overflow: auto; }
+.alarm { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--grid); }
+.days label { display: inline-flex; gap: 2px; align-items: center; }
+pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: auto; font-size: 12px; margin: 6px 0; }
+#toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #191919; color: #fff;
+  padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+#toast.on { opacity: .95; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Linino Matrix Clock</h1>
+  <span class="sub" id="hdr">接続中…</span>
+</header>
+<main>
+
+<section class="wide">
+  <div id="ring"><b id="ringText"></b>
+    <button data-cmd="dismiss">止める</button><button data-cmd="snooze">5 分スヌーズ</button></div>
+  <canvas id="panel" width="640" height="160" aria-label="LED パネルの表示"></canvas>
+  <div class="row">
+    <input id="msg" maxlength="200" placeholder="パネルに流す文字（英数字）" style="flex:1;min-width:180px">
+    <button class="primary" id="msgSend">流す</button>
+  </div>
+  <div class="muted">curl からも: <code id="curlHint"></code></div>
+</section>
+
+<section>
+  <h2>タイマー / ポモドーロ</h2>
+  <div class="big" id="tmBig">--:--</div>
+  <div class="muted" id="tmState">停止中</div>
+  <div class="row">
+    <button data-timer="60">1 分</button><button data-timer="180">3 分</button>
+    <button data-timer="300">5 分</button><button data-timer="600">10 分</button><button data-timer="1800">30 分</button>
+  </div>
+  <div class="row">
+    <input type="number" id="tmMin" min="0" max="1440" value="15"> <label>分</label>
+    <input type="number" id="tmSec" min="0" max="59" value="0"> <label>秒</label>
+    <input id="tmLabel" maxlength="24" placeholder="ラベル" style="width:110px">
+    <button class="primary" id="tmStart">開始</button>
+  </div>
+  <h3>ポモドーロ</h3>
+  <div class="row">
+    <label>作業</label><input type="number" id="pmWork" value="25" min="1" max="180">
+    <label>休憩</label><input type="number" id="pmBreak" value="5" min="1" max="60">
+    <label>長休憩</label><input type="number" id="pmLong" value="15" min="1" max="90">
+    <button class="primary" id="pmStart">開始</button>
+  </div>
+  <div class="row">
+    <button data-cmd="pause">一時停止</button><button data-cmd="resume">再開</button><button data-cmd="cancel">中止</button>
+  </div>
+</section>
+
+<section>
+  <h2>アラーム</h2>
+  <div id="alarms"></div>
+  <div class="row"><button id="alAdd">追加</button><button class="primary" id="alSave">保存</button></div>
+  <div class="muted">鳴ると表示が反転点滅します。ブザー（D5）は「表示とブザー」で有効にできます。</div>
+</section>
+
+<section>
+  <h2>表示とブザー</h2>
+  <div class="row"><label>秒の表示</label>
+    <select data-set="clock.seconds">
+      <option value="digits">HH:MM:SS（全高）</option><option value="bar">HH:MM + 秒バー</option>
+      <option value="dot">HH:MM + 秒ドット</option><option value="none">HH:MM のみ</option></select></div>
+  <div class="row"><label>コロン</label>
+    <select data-set="clock.colon"><option value="blink">点滅</option><option value="on">点灯</option></select>
+    <label><input type="checkbox" data-set="clock.hour24"> 24 時間</label>
+    <label><input type="checkbox" data-set="clock.leading_zero"> 先頭 0</label></div>
+  <div class="row"><label>数字のローリング</label><input type="number" data-set="clock.roll_ms" min="0" max="1000" step="50"> <label>ms</label>
+    <label>スクロール速度</label><input type="number" data-set="scroll_speed" min="5" max="80"></div>
+  <div class="row"><label><input type="checkbox" data-set="date.enabled"> 毎分 30 秒に日付</label>
+    <input data-set="date.format" style="width:110px" title="strftime 書式"></div>
+  <h3>明るさ（0–15）</h3>
+  <div class="row"><label>昼</label><input type="number" data-set="brightness.day" min="0" max="15">
+    <label>夜</label><input type="number" data-set="brightness.night" min="0" max="15">
+    <input type="time" data-set="brightness.night_from"> <label>〜</label><input type="time" data-set="brightness.night_to"></div>
+  <div class="row"><label><input type="checkbox" id="manOn"> 手動で固定</label>
+    <input type="range" id="manVal" min="0" max="15" style="width:160px"><span id="manShow" class="muted"></span>
+    <label><input type="checkbox" data-set="brightness.ldr.enabled"> 光センサー（A0）</label></div>
+  <h3>ブザー</h3>
+  <div class="row"><label><input type="checkbox" data-set="buzzer.enabled"> 有効</label>
+    <input type="number" data-set="buzzer.hz" min="100" max="8000" step="100"> <label>Hz</label>
+    <button data-cmd="beep">テスト</button></div>
+  <div class="row"><button class="primary" id="setSave">保存</button><span class="muted" id="setNote"></span></div>
+</section>
+
+<section>
+  <h2>天気</h2>
+  <div class="tiles">
+    <div class="tile"><div class="v" id="wTemp">–</div><div class="k" id="wText">–</div></div>
+    <div class="tile"><div class="v" id="wMaxMin">–</div><div class="k">最高 / 最低</div></div>
+    <div class="tile"><div class="v" id="wRain">–</div><div class="k">降水確率</div></div>
+    <div class="tile"><div class="v" id="wHum">–</div><div class="k">湿度</div></div>
+  </div>
+  <div class="muted" id="wNote"></div>
+  <h3>場所</h3>
+  <div class="row"><input data-set="weather.name" style="width:120px" placeholder="名前">
+    <label>緯度</label><input type="number" data-set="weather.latitude" step="0.01" min="-90" max="90">
+    <label>経度</label><input type="number" data-set="weather.longitude" step="0.01" min="-180" max="180"></div>
+  <div class="row"><label><input type="checkbox" data-set="weather.enabled"> 日付のあとに流す</label>
+    <button id="wHere">この端末の位置</button><button class="primary" id="wSave">保存</button></div>
+</section>
+
+<section class="wide">
+  <div class="row" style="justify-content:space-between">
+    <h2 style="margin:0">記録</h2>
+    <div class="seg" id="range"><button data-h="1">1 時間</button><button data-h="6">6 時間</button>
+      <button data-h="24" class="on">24 時間</button><button data-h="168">7 日</button></div>
+  </div>
+
+  <h3>時刻のずれ（NICT との差）</h3>
+  <div class="tiles">
+    <div class="tile"><div class="v" id="nOff">–</div><div class="k">最新のずれ</div></div>
+    <div class="tile"><div id="nGrade" class="status">–</div><div class="k">評価</div></div>
+    <div class="tile"><div class="v" id="nMean">–</div><div class="k">24 時間の平均 |ずれ|</div></div>
+    <div class="tile"><div class="v" id="nMax">–</div><div class="k">24 時間の最大 |ずれ|</div></div>
+    <div class="tile"><div class="v" id="nDelay">–</div><div class="k">往復遅延</div></div>
+  </div>
+  <div class="chart" id="cNtp"></div>
+  <div class="muted">+ は本体が遅れている。帯は ±遅延/2（真の値がこの範囲にある）。10 分ごとに測定。</div>
+
+  <h3>ネットワーク</h3>
+  <div class="tiles">
+    <div class="tile"><div id="tOnline" class="status">–</div><div class="k">インターネット</div></div>
+    <div class="tile"><div class="v" id="tGw">–</div><div class="k">ルーター応答</div></div>
+    <div class="tile"><div class="v" id="tInet">–</div><div class="k">インターネット応答</div></div>
+    <div class="tile"><div class="v" id="tSig">–</div><div class="k">Wi-Fi 電波</div></div>
+  </div>
+  <div class="chart" id="cLat"></div>
+  <div class="chart" id="cSig"></div>
+  <div class="row"><button id="tblBtn">表で表示</button></div>
+  <div id="tables" style="display:none">
+    <h3>時刻チェック（新しい順）</h3><div class="scroll"><table id="tNtp"></table></div>
+    <h3>ネットワーク（新しい順）</h3><div class="scroll"><table id="tNet"></table></div>
+    <h3>ネットワークの停止・復旧</h3><pre id="netEvents"></pre>
+  </div>
+</section>
+
+<section>
+  <h2>本体</h2>
+  <div class="tiles">
+    <div class="tile"><div class="v" id="bBright">–</div><div class="k">今の明るさ</div></div>
+    <div class="tile"><div class="v" id="bFw">–</div><div class="k">MCU ファーム</div></div>
+    <div class="tile"><div class="v" id="bErr">–</div><div class="k">CRC エラー</div></div>
+    <div class="tile"><div class="v" id="bUp">–</div><div class="k">デーモン稼働</div></div>
+  </div>
+</section>
+
+<section>
+  <h2>NTP サーバー（LAN 向け）</h2>
+  <div id="ntpSrv" class="status">–</div>
+  <div class="muted" id="ntpPeers"></div>
+  <p class="muted">PC の時刻をこの時計に合わせる（Windows、管理者の PowerShell）:</p>
+  <pre id="w32"></pre>
+</section>
+
+</main>
+<div id="toast"></div>
+<script>
+'use strict';
+var TOKEN = new URLSearchParams(location.search).get('token') || '';
+var $ = function (id) { return document.getElementById(id); };
+
+function api(path, body) {
+  var opt = { headers: {} };
+  if (TOKEN) opt.headers['X-Token'] = TOKEN;
+  if (body !== undefined) { opt.method = 'POST'; opt.body = JSON.stringify(body); opt.headers['Content-Type'] = 'application/json'; }
+  return fetch(path, opt).then(function (r) {
+    return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || r.status); return j; });
+  });
+}
+function toast(text) { var t = $('toast'); t.textContent = text; t.classList.add('on'); clearTimeout(toast.h); toast.h = setTimeout(function () { t.classList.remove('on'); }, 1800); }
+function fail(e) { toast('エラー: ' + e.message); }
+function cmd(name, args) { return api('/api/cmd', { cmd: name, args: args || {} }).then(applyTimers).catch(fail); }
+function pad(n) { return (n < 10 ? '0' : '') + n; }
+function hms(s) { s = Math.ceil(s); var h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return (h ? h + ':' + pad(m) : pad(m)) + ':' + pad(s % 60); }
+function hhmm(t) { var d = new Date(t * 1000); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+function stamp(t) { var d = new Date(t * 1000); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hhmm(t); }
+function ms(v, d) { return v == null ? '–' : v.toFixed(d == null ? 1 : d) + ' ms'; }
+function gradeClass(g) { return { excellent: 'good', good: 'good', fair: 'warning', poor: 'critical', failed: 'critical' }[g] || ''; }
+var GRADE_JA = { excellent: '非常に良い', good: '良い', fair: '注意', poor: '悪い', failed: '失敗' };
+
+/* ---------------- LED panel preview ---------------- */
+var panel = $('panel'), pctx = panel.getContext('2d');
+function drawPanel(hex) {
+  var W = 32, cols = [];
+  for (var i = 0; i < hex.length; i += 2) cols.push(parseInt(hex.substr(i, 2), 16));
+  var cw = panel.width / W, ch = panel.height / 8, r = Math.min(cw, ch) * 0.36;
+  pctx.fillStyle = '#0b0b0b'; pctx.fillRect(0, 0, panel.width, panel.height);
+  for (var x = 0; x < W; x++) for (var y = 0; y < 8; y++) {
+    var on = (cols[x] || 0) >> y & 1;
+    pctx.beginPath(); pctx.arc(x * cw + cw / 2, y * ch + ch / 2, r, 0, 6.2832);
+    pctx.fillStyle = on ? '#ff3b2f' : '#2a1513'; pctx.fill();
+  }
+}
+function pollFrame() {
+  if (document.hidden) return setTimeout(pollFrame, 1000);
+  api('/api/frame').then(function (j) { drawPanel(j.frame); }).catch(function () {}).then(function () { setTimeout(pollFrame, 500); });
+}
+$('curlHint').textContent = 'curl "http://' + location.host + '/api/msg?text=HELLO' + (TOKEN ? '&token=…' : '') + '"';
+$('msgSend').onclick = function () {
+  var v = $('msg').value; if (!v) return;
+  api('/api/msg', { text: v }).then(function () { toast('送りました'); $('msg').value = ''; }).catch(fail);
+};
+$('msg').onkeydown = function (e) { if (e.key === 'Enter') $('msgSend').click(); };
+
+/* ---------------- timers ---------------- */
+var timerState = null, timerAt = 0;
+function applyTimers(st) { timerState = st; timerAt = Date.now(); renderTimer(); return st; }
+function renderTimer() {
+  var st = timerState; if (!st) return;
+  var ring = st.ringing;
+  $('ring').classList.toggle('on', !!ring);
+  if (ring) $('ringText').textContent = ({ alarm: 'アラーム', timer: 'タイマー終了', pomodoro: 'ポモドーロ' }[ring.kind] || '') + ': ' + ring.label;
+  if (!st.mode) { $('tmBig').textContent = '--:--'; $('tmState').textContent = '停止中'; return; }
+  var left = st.paused ? st.remaining : Math.max(0, st.remaining - (Date.now() - timerAt) / 1000);
+  $('tmBig').textContent = hms(left);
+  var what = st.mode === 'pomodoro' ? (st.phase === 'work' ? '作業中' : '休憩中') + '（完了 ' + st.pomodoro.done + ' 回）' : 'タイマー ' + st.label;
+  $('tmState').textContent = what + (st.paused ? ' · 一時停止中' : '');
+}
+setInterval(renderTimer, 250);
+Array.prototype.forEach.call(document.querySelectorAll('[data-timer]'), function (b) {
+  b.onclick = function () { cmd('timer', { seconds: +b.dataset.timer }); };
+});
+Array.prototype.forEach.call(document.querySelectorAll('[data-cmd]'), function (b) {
+  b.onclick = function () { cmd(b.dataset.cmd).then(function () { if (b.dataset.cmd === 'beep') toast('鳴らしました（ブザーが無効だと鳴りません）'); }); };
+});
+$('tmStart').onclick = function () {
+  var s = (+$('tmMin').value || 0) * 60 + (+$('tmSec').value || 0);
+  cmd('timer', { seconds: s, label: $('tmLabel').value || 'TIMER' });
+};
+$('pmStart').onclick = function () { cmd('pomodoro', { work: +$('pmWork').value, 'break': +$('pmBreak').value, long: +$('pmLong').value }); };
+
+/* ---------------- alarms ---------------- */
+var DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'], DAYS_JA = ['月', '火', '水', '木', '金', '土', '日'];
+function alarmRow(a) {
+  var row = document.createElement('div'); row.className = 'alarm';
+  var en = document.createElement('input'); en.type = 'checkbox'; en.checked = a.enabled !== false; en.className = 'al-en'; en.title = '有効';
+  var t = document.createElement('input'); t.type = 'time'; t.value = a.time || '07:00'; t.className = 'al-time';
+  var lb = document.createElement('input'); lb.value = a.label || 'ALARM'; lb.maxLength = 24; lb.style.width = '100px'; lb.className = 'al-label';
+  var days = document.createElement('span'); days.className = 'days';
+  DAYS.forEach(function (d, i) {
+    var l = document.createElement('label'), c = document.createElement('input');
+    c.type = 'checkbox'; c.value = d; c.checked = !a.days || a.days.indexOf(d) >= 0;
+    l.appendChild(c); l.appendChild(document.createTextNode(DAYS_JA[i])); days.appendChild(l);
+  });
+  var del = document.createElement('button'); del.textContent = '削除'; del.onclick = function () { row.remove(); };
+  [en, t, lb, days, del].forEach(function (n) { row.appendChild(n); });
+  return row;
+}
+function renderAlarms(list) {
+  var box = $('alarms'); box.textContent = '';
+  if (!list.length) { var p = document.createElement('div'); p.className = 'muted'; p.textContent = 'アラームはありません'; box.appendChild(p); }
+  list.forEach(function (a) { box.appendChild(alarmRow(a)); });
+}
+$('alAdd').onclick = function () { var box = $('alarms'); if (!box.querySelector('.alarm')) box.textContent = ''; box.appendChild(alarmRow({ time: '07:00', days: DAYS.slice(0, 5) })); };
+$('alSave').onclick = function () {
+  var list = Array.prototype.map.call(document.querySelectorAll('#alarms .alarm'), function (r) {
+    return { time: r.querySelector('.al-time').value, label: r.querySelector('.al-label').value, enabled: r.querySelector('.al-en').checked,
+      days: Array.prototype.filter.call(r.querySelectorAll('.days input'), function (c) { return c.checked; }).map(function (c) { return c.value; }) };
+  });
+  api('/api/settings', { alarms: list }).then(function (s) { renderAlarms(s.alarms); toast('アラームを保存しました'); }).catch(fail);
+};
+
+/* ---------------- settings ---------------- */
+var settings = {};
+function fillSettings(s) {
+  settings = s;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-set]'), function (el) {
+    var v = s[el.dataset.set];
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v == null ? '' : v;
+  });
+  var man = s['brightness.manual'];
+  $('manOn').checked = man != null; $('manVal').value = man == null ? 8 : man; $('manVal').disabled = man == null;
+  $('manShow').textContent = man == null ? '' : man;
+  renderAlarms(s.alarms || []);
+}
+function collect(prefix) {
+  var out = {};
+  Array.prototype.forEach.call(document.querySelectorAll('[data-set]'), function (el) {
+    var k = el.dataset.set; if (prefix && k.indexOf(prefix) !== 0) return; if (!prefix && k.indexOf('weather.') === 0) return;
+    var v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? +el.value : el.value;
+    if (v !== settings[k]) out[k] = v;
+  });
+  return out;
+}
+$('manOn').onchange = function () {
+  $('manVal').disabled = !this.checked;
+  api('/api/settings', { 'brightness.manual': this.checked ? +$('manVal').value : null }).then(fillSettings).catch(fail);
+};
+$('manVal').oninput = function () { $('manShow').textContent = this.value; };
+$('manVal').onchange = function () { api('/api/settings', { 'brightness.manual': +this.value }).then(fillSettings).catch(fail); };
+$('setSave').onclick = function () {
+  var c = collect(null); if (!Object.keys(c).length) return toast('変更はありません');
+  api('/api/settings', c).then(function (s) { fillSettings(s); toast('保存しました'); }).catch(fail);
+};
+$('wSave').onclick = function () {
+  var c = collect('weather.'); if (!Object.keys(c).length) return toast('変更はありません');
+  api('/api/settings', c).then(function (s) { fillSettings(s); toast('保存しました。天気を取り直します'); }).catch(fail);
+};
+$('wHere').onclick = function () {
+  if (!navigator.geolocation) return toast('この端末では位置を取れません');
+  navigator.geolocation.getCurrentPosition(function (p) {
+    document.querySelector('[data-set="weather.latitude"]').value = p.coords.latitude.toFixed(2);
+    document.querySelector('[data-set="weather.longitude"]').value = p.coords.longitude.toFixed(2);
+    toast('位置を入れました。「保存」で反映します');
+  }, function () { toast('位置を取れませんでした（HTTP のページでは使えないことがあります）'); });
+};
+
+/* ---------------- status ---------------- */
+function setStatus(el, cls, text) { el.className = 'status ' + cls; el.textContent = text; }
+function pollStatus() {
+  api('/api/status').then(function (s) {
+    $('hdr').textContent = 'v' + s.version + ' · ' + s.local + (s.alerts.length ? ' · 警告: ' + s.alerts.join(', ') : '');
+    applyTimers(s.timers);
+    var w = s.weather;
+    $('wTemp').textContent = w ? w.temp.toFixed(1) + '°C' : '–';
+    $('wText').textContent = w ? w.text + (s.weather_place ? '（' + s.weather_place + '）' : '') : '–';
+    $('wMaxMin').textContent = w && w.max != null ? Math.round(w.max) + ' / ' + Math.round(w.min) + '°' : '–';
+    $('wRain').textContent = w && w.rain != null ? w.rain + '%' : '–';
+    $('wHum').textContent = w && w.humidity != null ? w.humidity + '%' : '–';
+    $('wNote').textContent = s.weather_error ? '取得エラー: ' + s.weather_error : (w ? '更新 ' + hhmm(w.time) + '（Open-Meteo）' : '取得待ち');
+    var n = s.ntp;
+    $('nOff').textContent = n && n.ok ? (n.offset_ms > 0 ? '+' : '') + n.offset_ms.toFixed(1) + ' ms' : '–';
+    if (n) setStatus($('nGrade'), gradeClass(n.ok ? n.grade : 'failed'), GRADE_JA[n.ok ? n.grade : 'failed']);
+    $('nMean').textContent = s.ntp_24h.mean_abs_ms != null ? s.ntp_24h.mean_abs_ms.toFixed(1) + ' ms' : '–';
+    $('nMax').textContent = s.ntp_24h.max_abs_ms != null ? s.ntp_24h.max_abs_ms.toFixed(1) + ' ms' : '–';
+    $('nDelay').textContent = n && n.ok ? ms(n.delay_ms) : '–';
+    var net = s.net, l = net && net.latest;
+    if (net) setStatus($('tOnline'), net.online === false ? 'critical' : net.online ? 'good' : '', net.online === false ? '停止中' : net.online ? '接続中' : '確認中');
+    $('tGw').textContent = l ? ms(l.gw_ms) : '–';
+    $('tInet').textContent = l ? ms(l.inet_ms) : '–';
+    $('tSig').textContent = l && l.signal != null ? l.signal + ' dBm' : '–';
+    $('bBright').textContent = s.brightness == null ? '–' : s.brightness;
+    $('bFw').textContent = s.mcu ? 'v' + s.mcu.fw : '–';
+    $('bErr').textContent = s.mcu ? s.mcu.crc_errors : '–';
+    var up = Math.floor(s.uptime); $('bUp').textContent = up > 3600 ? Math.floor(up / 3600) + ' 時間' : Math.floor(up / 60) + ' 分';
+    var ns = s.ntp_server;
+    setStatus($('ntpSrv'), ns.serving ? 'good' : 'warning', ns.serving ? 'LAN に時刻を配信中（UDP 123）' : (ns.running ? 'ntpd はクライアントのみ（配信していない）' : 'ntpd が動いていない'));
+    $('ntpPeers').textContent = ns.peers.length ? '同期先: ' + ns.peers.join(', ') : '';
+    $('w32').textContent = 'w32tm /config /manualpeerlist:"' + location.hostname + ',0x8" /syncfromflags:manual /update\nRestart-Service w32time\nw32tm /resync /force';
+  }).catch(function (e) { $('hdr').textContent = '接続できません: ' + e.message; });
+}
+
+/* ---------------- charts ---------------- */
+var SVGNS = 'http://www.w3.org/2000/svg';
+function el(name, attrs, parent) {
+  var n = document.createElementNS(SVGNS, name);
+  for (var k in attrs) n.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function niceTicks(lo, hi, n) {
+  if (lo === hi) { lo -= 1; hi += 1; }
+  var step = Math.pow(10, Math.floor(Math.log(( hi - lo) / n) / Math.LN10)), err = (hi - lo) / n / step;
+  step *= err >= 7.5 ? 10 : err >= 3.5 ? 5 : err >= 1.5 ? 2 : 1;
+  var t = [], v = Math.floor(lo / step) * step;
+  for (; v <= hi + step * 0.5; v += step) t.push(+v.toFixed(6));
+  return t;
+}
+/* opts: {series:[{name, color, pts:[[t,v|null]]}], band:[[t,lo,hi]], unit, zero, title, fmt} */
+function lineChart(host, opts) {
+  host.textContent = '';
+  var multi = opts.series.length > 1;
+  if (opts.label) { var cap = document.createElement('div'); cap.className = 'muted'; cap.style.margin = '10px 0 2px'; cap.textContent = opts.label; host.appendChild(cap); }
+  if (multi) {
+    var lg = document.createElement('div'); lg.className = 'legend';
+    opts.series.forEach(function (s) {
+      var sp = document.createElement('span'), i = document.createElement('i');
+      i.style.background = s.color; sp.appendChild(i); sp.appendChild(document.createTextNode(s.name)); lg.appendChild(sp);
+    });
+    host.appendChild(lg);
+  }
+  var W = host.clientWidth || 600, H = 190, m = { l: 52, r: multi ? 96 : 16, t: 10, b: 24 };
+  var svg = el('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': opts.title }, host);
+  var all = [], ts = [];
+  opts.series.forEach(function (s) { s.pts.forEach(function (p) { ts.push(p[0]); if (p[1] != null) all.push(p[1]); }); });
+  (opts.band || []).forEach(function (b) { all.push(b[1], b[2]); });
+  if (!ts.length || !all.length) {
+    el('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', fill: 'var(--text-secondary)', 'font-size': 12 }, svg).textContent = 'まだデータがありません';
+    return;
+  }
+  var tmin = Math.min.apply(null, ts), t0 = opts.from ? Math.max(opts.from, tmin) : tmin;  /* fit to the data inside the range */
+  var t1 = Math.max(Math.max.apply(null, ts), t0 + 60);
+  var lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
+  if (opts.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (opts.minSpan && hi - lo < opts.minSpan) { var mid = (hi + lo) / 2; lo = mid - opts.minSpan / 2; hi = mid + opts.minSpan / 2; }
+  var ticks = niceTicks(lo, hi, 4); lo = ticks[0]; hi = ticks[ticks.length - 1];
+  var X = function (t) { return m.l + (t - t0) / (t1 - t0) * (W - m.l - m.r); };
+  var Y = function (v) { return H - m.b - (v - lo) / (hi - lo || 1) * (H - m.t - m.b); };
+  ticks.forEach(function (v) {
+    el('line', { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), stroke: v === 0 && opts.zero ? 'var(--axis)' : 'var(--grid)', 'stroke-width': 1 }, svg);
+    el('text', { x: m.l - 6, y: Y(v) + 4, 'text-anchor': 'end', fill: 'var(--text-secondary)', 'font-size': 11 }, svg).textContent = (opts.fmt || String)(v);
+  });
+  var span = t1 - t0, xstep = span > 4 * 86400 ? 86400 : span > 12 * 3600 ? 4 * 3600 : span > 3 * 3600 ? 3600 : span > 3600 ? 1800 : 600;
+  for (var xt = Math.ceil(t0 / xstep) * xstep; xt <= t1; xt += xstep) {
+    el('text', { x: X(xt), y: H - 6, 'text-anchor': 'middle', fill: 'var(--text-secondary)', 'font-size': 11 }, svg).textContent = xstep >= 86400 ? stamp(xt).split(' ')[0] : hhmm(xt);
+  }
+  el('line', { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, stroke: 'var(--axis)', 'stroke-width': 1 }, svg);
+  if (opts.band && opts.band.length) {
+    var top = opts.band.map(function (b) { return X(b[0]) + ',' + Y(b[2]); });
+    var bot = opts.band.slice().reverse().map(function (b) { return X(b[0]) + ',' + Y(b[1]); });
+    el('polygon', { points: top.concat(bot).join(' '), fill: opts.series[0].color, 'fill-opacity': 0.1 }, svg);
+  }
+  opts.series.forEach(function (s) {
+    var d = '', pen = false;
+    s.pts.forEach(function (p) {
+      if (p[1] == null) { pen = false; return; }
+      d += (pen ? 'L' : 'M') + X(p[0]).toFixed(1) + ',' + Y(p[1]).toFixed(1); pen = true;
+    });
+    el('path', { d: d, fill: 'none', stroke: s.color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+    var last = null; for (var i = s.pts.length - 1; i >= 0; i--) if (s.pts[i][1] != null) { last = s.pts[i]; break; }
+    if (last) {
+      el('circle', { cx: X(last[0]), cy: Y(last[1]), r: 4, fill: s.color, stroke: 'var(--surface-1)', 'stroke-width': 2 }, svg);
+      if (multi) el('text', { x: X(last[0]) + 8, y: Y(last[1]) + 4, fill: 'var(--text-primary)', 'font-size': 11 }, svg).textContent = s.name;
+    }
+  });
+  /* hover: crosshair snaps to the nearest sample, one tooltip lists every series */
+  var cross = el('line', { y1: m.t, y2: H - m.b, stroke: 'var(--axis)', 'stroke-width': 1, visibility: 'hidden' }, svg);
+  var dots = opts.series.map(function (s) { return el('circle', { r: 4, fill: s.color, stroke: 'var(--surface-1)', 'stroke-width': 2, visibility: 'hidden' }, svg); });
+  var tip = document.createElement('div'); tip.className = 'tip'; host.appendChild(tip);
+  var base = opts.series[0].pts;
+  var hit = el('rect', { x: m.l, y: 0, width: W - m.l - m.r, height: H, fill: 'transparent', tabindex: 0 }, svg);
+  function show(idx) {
+    var p = base[idx]; if (!p) return;
+    var x = X(p[0]); cross.setAttribute('x1', x); cross.setAttribute('x2', x); cross.setAttribute('visibility', 'visible');
+    tip.textContent = '';
+    var tt = document.createElement('div'); tt.className = 't'; tt.textContent = stamp(p[0]); tip.appendChild(tt);
+    opts.series.forEach(function (s, k) {
+      var q = s.pts[idx], v = q ? q[1] : null;
+      dots[k].setAttribute('visibility', v == null ? 'hidden' : 'visible');
+      if (v != null) { dots[k].setAttribute('cx', X(q[0])); dots[k].setAttribute('cy', Y(v)); }
+      var r = document.createElement('div'); r.className = 'r';
+      var key = document.createElement('span'); key.className = 'key'; key.style.background = s.color;
+      var b = document.createElement('b'); b.textContent = v == null ? '—' : (opts.fmt || String)(v) + ' ' + opts.unit;
+      r.appendChild(key); r.appendChild(b);
+      if (multi || opts.extra) { var nm = document.createElement('span'); nm.className = 'muted'; nm.textContent = s.name; r.appendChild(nm); }
+      tip.appendChild(r);
+    });
+    if (opts.extra) { var ex = document.createElement('div'); ex.className = 't'; ex.textContent = opts.extra(idx); tip.appendChild(ex); }
+    tip.style.display = 'block';
+    var px = x / W * host.clientWidth, tw = tip.offsetWidth;
+    tip.style.left = Math.min(Math.max(0, px + 12), host.clientWidth - tw) + 'px'; tip.style.top = (multi ? 24 : 0) + 8 + 'px';
+  }
+  function nearest(clientX) {
+    var r = svg.getBoundingClientRect(), x = (clientX - r.left) / r.width * W, best = 0, bd = 1e9;
+    base.forEach(function (p, i) { var d = Math.abs(X(p[0]) - x); if (d < bd) { bd = d; best = i; } });
+    return best;
+  }
+  function hide() { cross.setAttribute('visibility', 'hidden'); dots.forEach(function (d) { d.setAttribute('visibility', 'hidden'); }); tip.style.display = 'none'; }
+  hit.addEventListener('pointermove', function (e) { show(nearest(e.clientX)); });
+  hit.addEventListener('pointerleave', hide);
+  hit.addEventListener('focus', function () { show(base.length - 1); });
+  hit.addEventListener('blur', hide);
+}
+
+var rangeH = 24;
+function table(tbl, head, rows) {
+  tbl.textContent = '';
+  var tr = document.createElement('tr');
+  head.forEach(function (h) { var th = document.createElement('th'); th.textContent = h; tr.appendChild(th); });
+  tbl.appendChild(tr);
+  rows.forEach(function (r) {
+    var row = document.createElement('tr');
+    r.forEach(function (c) { var td = document.createElement('td'); td.textContent = c; row.appendChild(td); });
+    tbl.appendChild(row);
+  });
+}
+function f1(v) { return v == null ? '—' : (+v).toFixed(1); }
+function loadCharts() {
+  var since = Date.now() / 1000 - rangeH * 3600;
+  var css = getComputedStyle(document.documentElement), c1 = css.getPropertyValue('--series-1').trim(), c2 = css.getPropertyValue('--series-2').trim();
+  api('/api/ntp').then(function (j) {
+    var rows = j.rows.filter(function (r) { return r[0] >= since; });
+    var ok = rows.filter(function (r) { return r[1] != null; });
+    lineChart($('cNtp'), { title: '時刻のずれ（ms）', unit: 'ms', zero: true, from: since, fmt: function (v) { return (+v).toFixed(Math.abs(v) < 10 ? 1 : 0); },
+      series: [{ name: 'ずれ', color: c1, pts: ok.map(function (r) { return [r[0], r[1]]; }) }],
+      band: ok.map(function (r) { return [r[0], r[1] - r[2] / 2, r[1] + r[2] / 2]; }),
+      extra: function (i) { var r = ok[i]; return GRADE_JA[r[4]] + ' · 遅延 ' + f1(r[2]) + ' ms · ' + r[5] + (r[6] === 'backup' ? '（予備）' : ''); } });
+    table($('tNtp'), ['時刻', 'ずれ ms', '遅延 ms', 'ばらつき ms', '評価', 'サーバー', 'ドリフト ppm'],
+      rows.slice().reverse().map(function (r) { return [stamp(r[0]), f1(r[1]), f1(r[2]), f1(r[3]), GRADE_JA[r[4]] || r[4], (r[5] || '—') + (r[6] === 'backup' ? '（予備）' : ''), r[7] == null ? '—' : r[7].toFixed(2)]; }));
+  }).catch(function () {});
+  api('/api/net').then(function (j) {
+    if (!j.enabled) return;
+    var rows = j.rows.filter(function (r) { return r[0] >= since; });
+    lineChart($('cLat'), { title: 'ネットワーク応答時間（ms）', label: '応答時間（ms）', unit: 'ms', zero: true, from: since, fmt: function (v) { return Math.round(v); },
+      series: [{ name: 'ルーター', color: c1, pts: rows.map(function (r) { return [r[0], r[1]]; }) },
+               { name: 'インターネット', color: c2, pts: rows.map(function (r) { return [r[0], r[2]]; }) }] });
+    lineChart($('cSig'), { title: 'Wi-Fi 電波強度（dBm）', label: 'Wi-Fi 電波強度（dBm、上ほど強い）', minSpan: 20, unit: 'dBm', from: since, fmt: function (v) { return Math.round(v); },
+      series: [{ name: 'Wi-Fi 電波', color: c1, pts: rows.map(function (r) { return [r[0], r[4]]; }) }] });
+    table($('tNet'), ['時刻', 'ルーター ms', 'インターネット ms', '損失', '電波 dBm', 'DNS'],
+      rows.slice().reverse().map(function (r) { return [stamp(r[0]), f1(r[1]), f1(r[2]), Math.round((r[3] || 0) * 100) + '%', r[4] == null ? '—' : r[4], r[5] ? 'OK' : '失敗']; }));
+    $('netEvents').textContent = j.events.length ? j.events.join('\n') : '（停止はまだありません）';
+  }).catch(function () {});
+}
+Array.prototype.forEach.call(document.querySelectorAll('#range button'), function (b) {
+  b.onclick = function () {
+    Array.prototype.forEach.call(document.querySelectorAll('#range button'), function (x) { x.classList.toggle('on', x === b); });
+    rangeH = +b.dataset.h; loadCharts();
+  };
+});
+$('tblBtn').onclick = function () { var t = $('tables'), on = t.style.display === 'none'; t.style.display = on ? 'block' : 'none'; this.textContent = on ? '表を隠す' : '表で表示'; };
+window.addEventListener('resize', function () { clearTimeout(loadCharts.h); loadCharts.h = setTimeout(loadCharts, 300); });
+if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addListener(loadCharts);
+
+api('/api/settings').then(fillSettings).catch(fail);
+pollFrame(); pollStatus(); loadCharts();
+setInterval(pollStatus, 2000);
+setInterval(loadCharts, 60000);
+</script>
+</body>
+</html>

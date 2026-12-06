@@ -2,7 +2,7 @@
 
 Linino ONE と MAX7219 8x32 LED マトリクスで作る高性能 LED マトリクス時計。
 
-Linux 側（AR9331 / OpenWrt）が毎フレームを描画し、MCU（ATmega32u4）が MAX7219 をハードウェア SPI で高速に駆動する二層構成。
+Linux 側（AR9331 / OpenWrt）が毎フレームを描画し、MCU（ATmega32u4）が MAX7219 を SPI で駆動する二層構成。
 Linux の計算力（NTP 時刻・フォント・アニメーション・設定）と MCU のリアルタイム性を両方使う。
 
 > **ステータス: 開発初期（v0.1）。** Linino ONE + MAX7219 8x32（FC-16 タイプ）の実機で、表示・向き・Linux→MCU 通信・フォールバック時計の動作を確認済み。
@@ -34,7 +34,7 @@ flowchart LR
   PC["PC (開発用)"]
   D -- "/dev/ttyATH0 ⇔ Serial1<br/>約 250000 baud" --> F
   PC -. "USB CDC (同じプロトコル)" .-> F
-  F -- "HW SPI 1MHz" --> M
+  F -- "SPI 約 1MHz" --> M
   L["CdS (A0, 任意)"] --> F
 ```
 
@@ -56,15 +56,21 @@ lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作
 - MAX7219 8x32 ドットマトリクス（8x8 x 4 連結、FC-16 タイプ）
 - （任意）CdS + 10kΩ の分圧で A0 へ
 
-| MAX7219 | Linino ONE |
+既定は拡張基板（Uno 形のピン配置）の D10 / D11 / D13 につなぐ配線:
+
+| MAX7219 | Linino ONE / 拡張基板 |
 |---|---|
 | VCC | 5V |
 | GND | GND |
-| DIN | MOSI |
+| DIN | D11 |
 | CS (LOAD) | D10 |
-| CLK | SCK |
+| CLK | D13 |
 
-ジャンパー線で配線する場合、SPI が速すぎると全点灯や崩れた図形が出る。既定は 1MHz（`MC_SPI_HZ`）。それでも崩れるなら配線（DIN/CLK の取り違え、DOUT 側への接続、VCC が 3.3V）を確認する。
+ATmega32u4 では D11 / D13 はハードウェア SPI ではないので、ファームがソフトウェア SPI（約 1MHz）で駆動する（`MC_DIN_PIN` / `MC_CLK_PIN`）。
+本体の `MOSI` / `SCK` ピンに直接つなぐ場合は、`platformio.ini` から `-DMC_DIN_PIN` と `-DMC_CLK_PIN` の 2 行を消すとハードウェア SPI（`MC_SPI_HZ`、既定 1MHz）になる。
+D13 は基板の LED とつながっているので、表示中は LED がかすかに光る。
+
+全点灯や崩れた図形が出るときは、配線（DIN と CLK の取り違え、DOUT 側への接続、VCC が 3.3V）か SPI の速さを疑う。
 
 8x32 を最大輝度で全点灯すると 1A 近く流れることがある。USB 給電では明るさを抑える（既定は昼 6 / 夜 0）。
 
@@ -100,7 +106,7 @@ sh linux/install.sh          # ssh ホスト名の既定は "linino"
 ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_clock.py --test 0'
 ```
 
-左から `1 2 3 4` と表示され、左端に左向きの矢印が出れば正しい。ずれていたら `firmware/platformio.ini` の次を調整して書き直す。
+左から `1 2 3 4` が正しい向き（鏡文字でない）で表示されれば正しい。ずれていたら `firmware/platformio.ini` の次を調整して書き直す。
 
 | フラグ | 意味 |
 |---|---|

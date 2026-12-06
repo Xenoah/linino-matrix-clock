@@ -53,20 +53,59 @@ enum {
 // ------------------------------------------------------------------ display
 static uint8_t fb[WIDTH];
 static uint8_t brightness = 4;
+// MAX7219 bus. Default: hardware SPI (DIN -> MOSI, CLK -> SCK). Define both
+// MC_DIN_PIN and MC_CLK_PIN to bit-bang on any pins instead (e.g. D11/D13 on
+// an Uno-style expansion board, where those are not the 32u4's SPI pins).
+#if defined(MC_DIN_PIN) && defined(MC_CLK_PIN)
+#define MC_SOFT_SPI 1
+static volatile uint8_t *dinOut, *clkOut;
+static uint8_t dinMask, clkMask;
+
+static void busBegin() {
+  pinMode(MC_DIN_PIN, OUTPUT);
+  pinMode(MC_CLK_PIN, OUTPUT);
+  digitalWrite(MC_CLK_PIN, LOW);
+  dinOut = portOutputRegister(digitalPinToPort(MC_DIN_PIN));
+  clkOut = portOutputRegister(digitalPinToPort(MC_CLK_PIN));
+  dinMask = digitalPinToBitMask(MC_DIN_PIN);
+  clkMask = digitalPinToBitMask(MC_CLK_PIN);
+}
+static inline void busStart() { digitalWrite(MC_CS_PIN, LOW); }
+static inline void busEnd() { digitalWrite(MC_CS_PIN, HIGH); }
+// ~1 MHz with direct port writes; interrupts stay on so Serial1 keeps receiving
+static void busByte(uint8_t b) {
+  for (uint8_t i = 0; i < 8; i++) {
+    uint8_t sreg = SREG;
+    cli();
+    if (b & 0x80) *dinOut |= dinMask; else *dinOut &= ~dinMask;
+    SREG = sreg;
+    b <<= 1;
+    sreg = SREG;
+    cli();
+    *clkOut |= clkMask;   // MAX7219 samples DIN on the rising edge
+    *clkOut &= ~clkMask;
+    SREG = sreg;
+  }
+}
+#else
+#define MC_SOFT_SPI 0
 #ifndef MC_SPI_HZ
 #define MC_SPI_HZ 1000000UL
 #endif
 static const SPISettings spiCfg(MC_SPI_HZ, MSBFIRST, SPI_MODE0);
+static void busBegin() { SPI.begin(); }
+static inline void busStart() { SPI.beginTransaction(spiCfg); digitalWrite(MC_CS_PIN, LOW); }
+static inline void busEnd() { digitalWrite(MC_CS_PIN, HIGH); SPI.endTransaction(); }
+static inline void busByte(uint8_t b) { SPI.transfer(b); }
+#endif
 
 static void maxWriteAll(uint8_t reg, uint8_t val) {
-  SPI.beginTransaction(spiCfg);
-  digitalWrite(MC_CS_PIN, LOW);
+  busStart();
   for (uint8_t i = 0; i < MC_MODULES; i++) {
-    SPI.transfer(reg);
-    SPI.transfer(val);
+    busByte(reg);
+    busByte(val);
   }
-  digitalWrite(MC_CS_PIN, HIGH);
-  SPI.endTransaction();
+  busEnd();
 }
 
 static void maxInit() {
@@ -96,16 +135,14 @@ static uint8_t moduleByte(uint8_t m, uint8_t reg) {
 
 static void show() {
   for (uint8_t reg = 0; reg < 8; reg++) {
-    SPI.beginTransaction(spiCfg);
-    digitalWrite(MC_CS_PIN, LOW);
+    busStart();
     // the first word shifted out ends up in the module farthest from DIN
     for (int8_t chain = MC_MODULES - 1; chain >= 0; chain--) {
       uint8_t m = MC_DIN_ON_RIGHT ? (MC_MODULES - 1 - chain) : chain;
-      SPI.transfer(reg + 1);
-      SPI.transfer(moduleByte(m, reg));
+      busByte(reg + 1);
+      busByte(moduleByte(m, reg));
     }
-    digitalWrite(MC_CS_PIN, HIGH);
-    SPI.endTransaction();
+    busEnd();
   }
 }
 
@@ -148,9 +185,8 @@ static void renderFallback(unsigned long now) {
 
 static void testPattern(uint8_t id) {
   memset(fb, 0, sizeof(fb));
-  if (id == 0) {          // module numbers + an arrow pointing left
-    for (uint8_t m = 0; m < MC_MODULES; m++) drawDigit(m * 8 + 1, (m + 1) % 10);
-    fb[0] = 0x08; fb[1] |= 0x1C;
+  if (id == 0) {          // module numbers 1 2 3 4 from the left (mirroring shows up in the digits)
+    for (uint8_t m = 0; m < MC_MODULES; m++) drawDigit(m * 8 + 2, (m + 1) % 10);
   } else if (id == 1) {   // all on
     memset(fb, 0xFF, sizeof(fb));
   } else {                // checkerboard
@@ -256,7 +292,7 @@ static Parser usbParser = {&Serial};
 void setup() {
   pinMode(MC_CS_PIN, OUTPUT);
   digitalWrite(MC_CS_PIN, HIGH);
-  SPI.begin();
+  busBegin();
   delay(50);  // let the MAX7219s finish their power-on reset
   maxInit();
   memset(fb, 0, sizeof(fb));

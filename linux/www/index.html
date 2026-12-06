@@ -151,6 +151,7 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
   <h3>画面の切り替え</h3>
   <div class="row"><select data-set="transition.style">
       <option value="random">ランダム（毎回ちがう効果）</option>
+      <option value="fade">フェード（ふわっと入れ替わる）</option>
       <option value="gravity">落下（列が落ちて、次が降ってくる）</option>
       <option value="crt">ブラウン管（線に潰れて開く）</option>
       <option value="scan">スキャン（光る線が走る）</option>
@@ -162,6 +163,16 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
       <option value="none">なし</option></select>
     <input type="number" data-set="transition.ms" min="100" max="3000" step="100"> <label>ms</label>
     <button id="trTry">試す</button></div>
+  <h3>MCU 描画エンジン</h3>
+  <div class="muted">ファーム v3 以降で、切り替え・数字のローリング・スクロールを MCU が約 140 fps・8 段階の明るさで描きます。</div>
+  <div class="row"><select data-set="engine.mode">
+      <option value="auto">使う（MCU が描画）</option><option value="off">使わない（従来の 2 値表示）</option></select>
+    <label><input type="checkbox" data-set="engine.gray"> 階調（8 段階）</label></div>
+  <div class="row"><label>点くまで</label><input type="number" data-set="engine.fade_in" min="0" max="2000" step="10"> <label>ms</label>
+    <label>消えるまで（残光）</label><input type="number" data-set="engine.fade_out" min="0" max="2000" step="10"> <label>ms</label></div>
+  <details><summary class="muted">ちらつき調整</summary>
+    <div class="row"><label>階調の基準時間</label><input type="number" data-set="engine.slot_us" min="600" max="4000" step="100"> <label>µs</label>
+      <span class="muted">短いほどちらつきにくく、長いほど中間の明るさが安定します（1 周期 = 7 倍）</span></div></details>
   <h3>明るさ（0–15）</h3>
   <div class="row"><label>昼</label><input type="number" data-set="brightness.day" min="0" max="15">
     <label>夜</label><input type="number" data-set="brightness.night" min="0" max="15">
@@ -243,6 +254,7 @@ pre { background: var(--bg); border-radius: 8px; padding: 8px 10px; overflow: au
   <div class="tiles">
     <div class="tile"><div class="v" id="bBright">–</div><div class="k">今の明るさ</div></div>
     <div class="tile"><div class="v" id="bFw">–</div><div class="k">MCU ファーム</div></div>
+    <div class="tile"><div class="v" id="bFps">–</div><div class="k">MCU 描画</div></div>
     <div class="tile"><div class="v" id="bErr">–</div><div class="k">CRC エラー</div></div>
     <div class="tile"><div class="v" id="bUp">–</div><div class="k">デーモン稼働</div></div>
   </div>
@@ -473,6 +485,7 @@ function pollStatus() {
     $('bBright').textContent = s.brightness == null ? '–' : s.brightness;
     $('bFw').textContent = s.mcu ? 'v' + s.mcu.fw : '–';
     $('bErr').textContent = s.mcu ? s.mcu.crc_errors : '–';
+    $('bFps').textContent = s.mcu && s.mcu.fps != null ? (s.engine ? s.mcu.fps + ' fps' + (s.mcu.gray ? '・階調' : '') : '停止中') : '–';
     var up = Math.floor(s.uptime); $('bUp').textContent = up > 3600 ? Math.floor(up / 3600) + ' 時間' : Math.floor(up / 60) + ' 分';
     var ns = s.ntp_server;
     setStatus($('ntpSrv'), ns.serving ? 'good' : 'warning', ns.serving ? 'LAN に時刻を配信中（UDP 123）' : (ns.running ? 'ntpd はクライアントのみ（配信していない）' : 'ntpd が動いていない'));

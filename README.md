@@ -2,17 +2,21 @@
 
 Linino ONE と MAX7219 8x32 LED マトリクスで作る高性能 LED マトリクス時計。
 
-Linux 側（AR9331 / OpenWrt）が毎フレームを描画し、MCU（ATmega32u4）が MAX7219 を SPI で駆動する二層構成。
-Linux の計算力（NTP 時刻・フォント・アニメーション・設定）と MCU のリアルタイム性を両方使う。
+Linux 側（AR9331 / OpenWrt）が「何を出すか」を決め、MCU（ATmega32u4）が描画エンジンとして MAX7219 を約 140fps・8 段階の明るさで駆動する二層構成。
+Linux の計算力（NTP 時刻・フォント・天気・設定・Web）と MCU のリアルタイム性を両方使う。
 
 > **ステータス: 開発初期（0.x）。** Linino ONE + MAX7219 8x32（FC-16 タイプ）の実機で、表示・向き・Linux→MCU 通信・フォールバック時計の動作を確認済み。
 
 ## 特長
 
-- **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（イーズアウト、350ms）
-- **画面切り替えエフェクト**: 時計・日付/天気・メッセージ・タイマー・アラームが切り替わるたびに 8 種類から毎回ちがう効果で切り替え（落下 / ブラウン管 / スキャン / ディゾルブ / カーテン / 横・上・下スライド）。Web 画面で固定・長さ変更も可
+- **MCU 描画エンジン（ファーム v3）**: MCU が約 140fps で描画する
+  - **8 段階の明るさ（擬似グレースケール）**: 1:2:4 の時間で 3 枚のビットプレーンを切り替え、中間の明るさを出す
+  - **フェードと残光**: 1 ドットずつ「ふわっと点いて、余韻を残して消える」（コロンの点滅もやわらかく）
+  - **サブピクセル移動**: 切り替えやスクロールが 1 ドット未満の単位でなめらかに動く
+  - **Linux の負担減**: Linux は内容が変わったときだけ送る（ループ 10fps、CPU 約 18% → 約 9%）
+- **ローリング数字**: 桁が変わるとき縦にスライドするアニメーション（350ms、変わった桁だけ MCU が動かす）
+- **画面切り替えエフェクト**: 時計・日付/天気・メッセージ・タイマー・アラームが切り替わるたびに 9 種類から毎回ちがう効果で切り替え（フェード / 落下 / ブラウン管 / スキャン / ディゾルブ / カーテン / 横・上・下スライド）。Web 画面で固定・長さ変更も可
 - **HH:MM:SS 全高表示**: 8 ドット高の数字で時・分・秒まで表示（時分は幅 4、秒は幅 3）。`clock.seconds` を `bar` / `dot` / `none` にすると HH:MM + 最下段の秒バー表示
-- **30fps 描画**: 変化したフレームだけ送信、1 秒ごとにキープアライブ
 - **日付と天気のスクロール**: 毎分 30 秒に日付と天気を流す（例: `Sun 12/06  19°C Cloudy 21/12 30%` = 現在気温・天気・最高/最低・降水確率）。天気は Open-Meteo から 15 分ごとに取得
 - **ネットワーク監視**: 1 分ごとにルーター・インターネット（1.1.1.1 / 8.8.8.8）への ping、DNS、Wi-Fi 電波強度を記録。インターネットが 2 回続けて落ちたら右上のドットが点滅し `NET DOWN`、戻ったら `NET OK (down N min)` を流す
 - **メッセージ表示**: `/tmp/matrix-clock.msg` に書いた文字列を 1 回スクロール（`ssh linino 'echo HELLO > /tmp/matrix-clock.msg'`）
@@ -32,16 +36,16 @@ Linux の計算力（NTP 時刻・フォント・アニメーション・設定�
 ```mermaid
 flowchart LR
   subgraph AR9331["AR9331 (Linux / OpenWrt)"]
-    D["matrix_clock.py<br/>描画・スケジュール・明るさ<br/>30fps"]
+    D["matrix_clock.py<br/>画面の内容・スケジュール・明るさ<br/>変化したときだけ送信"]
   end
   subgraph MCU["ATmega32u4"]
-    F["firmware<br/>パケット受信・MAX7219 駆動<br/>フォールバック時計"]
+    F["firmware（描画エンジン）<br/>切り替え・フェード・スクロール ~140fps<br/>8 段階ビットプレーン・フォールバック時計"]
   end
   M["MAX7219 x4<br/>8x32 LED"]
   PC["PC (開発用)"]
   D -- "/dev/ttyATH0 ⇔ Serial1<br/>約 250000 baud" --> F
   PC -. "USB CDC (同じプロトコル)" .-> F
-  F -- "SPI 約 1MHz" --> M
+  F -- "ソフト SPI 約 1.5MHz" --> M
   L["CdS (A0, 任意)"] --> F
 ```
 
@@ -54,8 +58,17 @@ lininoIO（標準の MCU ファーム）では Linux から GPIO を 1 回操作
 |---|---|
 | フレーム | 32 バイト（1 列 1 バイト、bit0 = 最上段） |
 | 1 フレームの転送 | 37 バイト ≈ 1.5ms @250000 baud |
-| Linux 側の描画能力 | 実機（AR9331, Python 2.7）で約 98 フレーム/秒 → 30fps で CPU 約 30% |
-| MCU ファーム | Flash 7.2KB / 28KB、RAM 466B / 2.5KB |
+| MCU の描画 | 約 143fps（1 周期 = 基準 1ms × 7）。どの切り替え効果・スクロール中でも 140fps 前後（1 フレーム最大約 7ms） |
+| 明るさの段階 | 8（デューティ 0, 1/7 … 7/7。ガンマ 2.2 で見た目が等間隔になるよう割り当て）× MAX7219 の 16 段階の全体輝度 |
+| MCU ファーム | Flash 18KB / 28KB、RAM 1.9KB / 2.5KB |
+
+### MCU 描画エンジンのしくみ
+
+- **ビットプレーン**: 各ドットの明るさ（0–7）を 3 枚の 1 ビット画像に分け、タイマー割り込みで「プレーン 2 → 0 → 2 → 1」を 2:1:2:2 の時間で切り替える（いちばん明るいプレーンを 2 回に分けて、ちらつきを抑える）。全点灯・全消灯だけの画面では書き込みが発生しない
+- **パイプライン（1 フレーム）**: 内容（静止画 or スクロール窓）→ 切り替え効果 → フェード（点灯・消灯の速さを制限）→ ガンマ変換 → ビットプレーン
+- **割り込み**: MAX7219 への書き込みは割り込み内で行い、割り込み中も UART 受信を止めない（250kbaud を取りこぼさない）。ピンの切り替えは PINx への書き込みで 1 命令・アトミック
+- **Linux との分担**: Linux は画面が変わる瞬間に `TRANS`（効果・長さ・対象の列）と新しい内容を送り、スクロールは文字の窓（64 列）と速度を送る。MCU はその間を自分の時計で補間する
+- 古いファーム（v2 以前）がつながっているときや `engine.mode` が `off` のときは、従来どおり Linux が 30fps で描画する
 
 ## ハードウェア
 
@@ -108,7 +121,7 @@ sh linux/install.sh          # ssh ホスト名の既定は "linino"
 
 ### 3. 向きの確認
 
-モジュールの並びや上下左右が合わないときはテストパターンを出す:
+モジュールの並びや上下左右が合わないときはテストパターンを出す（`--test 3` は明るさ 8 段階のグラデーション）:
 
 ```
 ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_clock.py --test 0'
@@ -129,7 +142,12 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 
 | キー | 既定 | 説明 |
 |---|---|---|
-| `fps` | 30 | 描画レート |
+| `fps` | 30 | Linux が描画するときのフレームレート（古いファーム、またはエンジン無効時） |
+| `engine.mode` | `auto` | `auto` = ファーム v3 以降なら MCU が描画、`off` = Linux が 2 値で描画 |
+| `engine.gray` | true | 8 段階の明るさ（false で 2 値。フェードやサブピクセル移動もカクっとした見た目になる） |
+| `engine.fade_in` / `fade_out` | 40 / 160 | ドットが点く / 消えるまでの時間（ms、0 で即時）。消える方を長くすると残光になる |
+| `engine.slot_us` | 1000 | ビットプレーンの基準時間（µs、600–4000）。1 周期はこの 7 倍 |
+| `engine.linux_fps` | 10 | エンジン使用中の Linux のループ回数 |
 | `clock.hour24` / `leading_zero` | true / true | 24 時間表記・先頭 0 |
 | `clock.colon` | `blink` | `blink` / `on` |
 | `clock.seconds` | `digits` | `digits` = HH:MM:SS を全高で表示。`bar` / `dot` / `none` = HH:MM（5x7）+ 最下段の秒表示 |
@@ -143,7 +161,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `weather.enabled` | true | 天気の取得と表示 |
 | `netmon.enabled` / `targets` | true / 1.1.1.1, 8.8.8.8 | ネットワーク監視（停止・復旧は `/tmp/matrix-clock/net.log`） |
 | `web.port` / `token` | 8080 / なし | Web 画面と API |
-| `transition.style` / `ms` | `random` / 600 | 画面切り替えの効果（`random` / `none` / `gravity` / `crt` / `scan` / `dissolve` / `curtain` / `push_left` / `slide_up` / `slide_down`）と長さ |
+| `transition.style` / `ms` | `random` / 600 | 画面切り替えの効果（`random` / `none` / `fade` / `gravity` / `crt` / `scan` / `dissolve` / `curtain` / `push_left` / `slide_up` / `slide_down`）と長さ |
 | `ntp_check.enabled` / `interval` | true / 600 | 時刻精度の監視と間隔（秒） |
 | `ntp_check.primary` / `backup` | `ntp.nict.jp` / mfeed・Cloudflare・Google | 問い合わせ先。primary が全滅したら backup を順に使う |
 | `ntp_check.log` | `/tmp/matrix-clock/ntp.log` | 1 回 1 行の記録（RAM 上なので再起動で消える） |
@@ -154,7 +172,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 
 - パネルのライブ表示（0.5 秒ごと）と、パネルに流すメッセージ
 - タイマー・ポモドーロ・アラームの操作。鳴っているときは「止める」「スヌーズ」
-- 表示（秒の出し方・コロン・日付）、明るさ（昼夜・手動固定・光センサー）、ブザー。保存すると `/etc/matrix-clock.json` に書き込む
+- 表示（秒の出し方・コロン・日付・切り替え効果）、MCU 描画エンジン（階調・フェード時間）、明るさ（昼夜・手動固定・光センサー）、ブザー。保存すると `/etc/matrix-clock.json` に書き込む
 - 天気の場所: 地名で検索して候補から選び「保存」（緯度・経度の直接入力、この端末の位置も可）
 - 記録: NICT とのずれ（±遅延/2 の帯つき）、ルーター / インターネットの応答時間、Wi-Fi 電波強度のグラフ（1 時間〜7 日）と表
 
@@ -169,7 +187,7 @@ ssh linino '/etc/init.d/matrix-clock stop; python /usr/lib/matrix-clock/matrix_c
 | `GET /api/geocode?q=...` | 地名検索（天気の場所選び用、Open-Meteo） |
 
 LAN 内の誰でも操作できる。制限したいときは設定に `"web": {"token": "好きな文字列"}` を入れると、`?token=...` か `X-Token` ヘッダーが必要になる（Web 画面は `http://linino.local:8080/?token=...` で開く）。
-Web 画面を開いている間はライブ表示の取得で CPU 使用率が上がる（約 30% → 45%）。
+Web 画面を開いている間はライブ表示の取得で CPU 使用率が上がる。ライブ表示は Linux が決めた内容（2 値）で、MCU のフェードや切り替え効果は映らない。
 
 ## タイマー・アラームの操作
 
@@ -256,10 +274,14 @@ python -m unittest discover -s linux/tests
 | `0x02` BRIGHT | → MCU | 1 バイト（0–15） | 明るさ |
 | `0x03` TIME | → MCU | uint32 LE（0 時からの秒） | フォールバック時計用の時刻同期 |
 | `0x04` PING | → MCU | なし | `STATUS` を返す |
-| `0x05` TEST | → MCU | 1 バイト（0=並び確認, 1=全点灯, 2=市松） | テストパターン |
+| `0x05` TEST | → MCU | 1 バイト（0=並び確認, 1=全点灯, 2=市松, 3=グラデーション） | テストパターン |
 | `0x06` POWER | → MCU | 1 バイト（0/1） | 表示 OFF/ON |
 | `0x07` BUZZ | → MCU | uint16 LE 周波数 Hz（0 で停止）, uint16 LE 長さ ms | ブザー（`MC_BUZZER_PIN`、既定 D5） |
-| `0x84` STATUS | ← MCU | 12 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit） |
+| `0x08` GRAY | → MCU | 128 バイト（1 ドット 4 bit、列 x は 4x〜4x+3 バイト、下位 4 bit が偶数行） | 16 段階の静止画（v3） |
+| `0x09` FX | → MCU | uint8 階調 on/off, uint16 点灯 ms, uint16 消灯 ms, uint16 基準 µs | エンジン設定（v3） |
+| `0x0A` TRANS | → MCU | uint8 効果, uint16 ms, uint8 行マスク, [4 バイト 列マスク] | 今の表示から次に届く内容へ切り替える（v3）。効果: 1 fade, 2 slide_up, 3 slide_down, 4 push_left, 5 dissolve, 6 scan, 7 gravity, 8 crt, 9 curtain |
+| `0x0B` SCROLL | → MCU | int16 速度（px/秒 × 16）, uint16 位置（1/256 px）, 最大 64 列 | 画面の列 x に窓の列 x + 位置 + 速度 × 経過時間 を表示（v3） |
+| `0x84` STATUS | ← MCU | 17 バイト | fw 版, モジュール数, A0 値, 受信フレーム数, CRC エラー数, 稼働秒（下位 16bit）, 描画 fps, 階調 on/off, 直近 1 秒で最も遅いフレームの描画時間 µs |
 
 ## ロードマップ
 
@@ -272,6 +294,7 @@ python -m unittest discover -s linux/tests
 - [x] タイマー・ポモドーロ・アラーム（ブザー対応）
 - [x] LAN 向け NTP サーバー
 - [ ] NTP 未同期時の表示
+- [x] MCU 描画エンジン（8 段階の明るさ・フェード・140fps の切り替えとスクロール）
 
 ## ライセンス
 

@@ -1,8 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Clock renderer + main loop. Renders every frame on Linux and streams it to the MCU."""
+"""Clock renderer + main loop.
+
+Linux composes every screen. With firmware v3+ (the MCU rendering engine) it
+sends content only when it changes and lets the MCU animate transitions, digit
+rolls, fades and scrolling at ~140 fps in grayscale; with older firmware it
+renders the animations itself and streams 1-bit frames at `fps`."""
 from __future__ import absolute_import, division, print_function
 import copy
 import json
+import math
 import os
 import socket
 import struct
@@ -49,7 +55,15 @@ DEFAULTS = {
     'alarms': [],                    # [{"time": "07:30", "days": ["mon", ...], "enabled": true, "label": "ALARM"}]
     'ring': {'alarm': 60, 'timer': 20, 'pomodoro': 4},   # seconds the display flashes
     'buzzer': {'enabled': False, 'hz': 2000},           # piezo on the MCU (MC_BUZZER_PIN, D5)
-    'transition': {'style': 'random', 'ms': 600},      # random | none | gravity | crt | scan | ...
+    'transition': {'style': 'random', 'ms': 600},      # random | none | fade | gravity | crt | scan | ...
+    'engine': {                      # MCU rendering engine (firmware v3+)
+        'mode': 'auto',              # auto = use it when the firmware has it, off = Linux animates (1-bit)
+        'gray': True,                # 8-level grayscale (bit planes)
+        'fade_in': 40,               # ms for a pixel to light fully
+        'fade_out': 160,             # ms for a pixel to go dark (afterglow)
+        'slot_us': 1000,             # bit-plane base slot; one cycle = 7 slots
+        'linux_fps': 10,             # Linux loop rate while the MCU animates
+    },
 }
 
 
@@ -116,6 +130,13 @@ class ClockApp(object):
         self.shown = bytearray(self.w)   # what the panel showed last frame (transition source)
         self.trans = None           # {'name', 'from', 'start', 'ms'}
         self.last_effect = None
+        self.pending_fx = None      # (effect, ms, rows, cols): transition for the MCU to run next
+        self.roll_req = None        # (cols, rows) of clock digits that changed this frame
+        self.sent_frame = None      # last content sent to the MCU
+        self.scroll_sent = None     # start time of the scroll whose window was sent
+        self.fx_sent = None
+        self.fx_time = 0
+        self.engine_was = False
         transitions.warm_up()
 
     def command(self, cmd, args=None):
@@ -219,12 +240,24 @@ class ClockApp(object):
         if self.digits is None or len(self.digits) != len(digits):
             self.digits = digits
             self.rolls = {}
-        roll_s = c['roll_ms'] / 1000.0
-        for i in range(len(digits)):
-            if digits[i] != self.digits[i] and roll_s > 0:
+        engine = self.engine_on()
+        roll_s = 0 if engine else c['roll_ms'] / 1000.0     # the MCU rolls digits itself
+        changed = [i for i in range(len(digits)) if digits[i] != self.digits[i]]
+        if roll_s > 0:
+            for i in changed:
                 self.rolls[i] = (self.digits[i], digits[i], now)
+        old = self.digits
         self.digits = digits
         xs, colons, colon_bits, clip = self.digit_layout()
+        if engine and changed and c['roll_ms'] > 0:
+            cols = []
+            for i in changed:
+                x, font = xs[i]
+                cols.extend(range(x, x + max(len(font[old[i]]), len(font[digits[i]]))))
+            rows = 0
+            for r in range(clip[0], clip[1]):
+                rows |= 1 << r
+            self.roll_req = (cols, rows)
         for i, (x, font) in enumerate(xs):
             r = self.rolls.get(i)
             if r and now - r[2] < roll_s:
@@ -323,18 +356,25 @@ class ClockApp(object):
         return sid
 
     def render(self, now):
+        self.roll_req = None
         sid = self.compose(now)
         cv = self.canvas
+        engine = self.engine_on()
         if sid != self.screen:
             t = self.cfg.get('transition') or {}
             name = transitions.pick(t.get('style', 'random'), self.last_effect)
+            ms = max(100, int(t.get('ms', 600)))
+            self.trans = None
             if name:
-                self.trans = {'name': name, 'from': bytearray(self.shown), 'start': now,
-                              'ms': max(100, int(t.get('ms', 600)))}
                 self.last_effect = name
-            else:
-                self.trans = None
+                if engine:
+                    self.pending_fx = (name, ms, 0xFF, None)
+                else:
+                    self.trans = {'name': name, 'from': bytearray(self.shown), 'start': now, 'ms': ms}
             self.screen = sid
+        elif engine and self.roll_req and not self.pending_fx:
+            cols, rows = self.roll_req
+            self.pending_fx = ('slide_up', self.cfg['clock']['roll_ms'], rows, cols)
         tr = self.trans
         if tr:
             p = (now - tr['start']) * 1000.0 / tr['ms']
@@ -398,6 +438,66 @@ class ClockApp(object):
         night = (a <= m or m < z) if a > z else (a <= m < z)
         return b['night'] if night else b['day']
 
+    # ------------------------------------------------------------ MCU engine
+    def mcu_fw(self):
+        """Firmware version of the MCU if it answered a PING in the last 30 s, else 0."""
+        m = self.mcu
+        if not m or time.time() - m.get('time', 0) > 30:
+            return 0
+        return m.get('fw') or 0
+
+    def engine_on(self):
+        return self.cfg['engine']['mode'] == 'auto' and self.mcu_fw() >= protocol.ENGINE_FW
+
+    def loop_fps(self):
+        if self.engine_on() and not self.timers.ringing:
+            return max(1, int(self.cfg['engine'].get('linux_fps', 10)))
+        return self.cfg['fps']
+
+    def scroll_packet(self, now, sc):
+        """Window of the scrolling text around the panel; the MCU moves it between updates."""
+        text, start, width = sc
+        speed = self.cfg['scroll_speed']
+        xf = self.w - (now - start) * speed          # screen x of the text's first column
+        xi = int(math.floor(xf))
+        win = Canvas(protocol.SCROLL_MAX)
+        win.draw_text(xi + 1, text)                   # window column j = screen column j - 1
+        return protocol.scroll(win.buf, int(round((1 - (xf - xi)) * 256)), speed)
+
+    def engine_packets(self, now, frame):
+        out = b''
+        tr, self.pending_fx = self.pending_fx, None
+        if tr:
+            name, ms, rows, cols = tr
+            out += protocol.trans(name, ms, rows, cols, self.w)
+        sc = self.scroll if (self.screen or '').startswith('scroll:') else None
+        if sc:
+            lookahead = protocol.SCROLL_MAX - self.w - 2
+            every = min(0.4, 0.5 * lookahead / max(1.0, self.cfg['scroll_speed']))
+            if tr or self.scroll_sent != sc[1] or now - self.last_send > every:
+                out += self.scroll_packet(now, sc)
+                self.scroll_sent = sc[1]
+                self.sent_frame = None
+                self.last_send = now
+        elif tr or frame != self.sent_frame or now - self.last_send > 1.0:
+            out += protocol.frame(frame)
+            self.sent_frame = frame
+            self.scroll_sent = None
+            self.last_send = now
+        return out
+
+    def fx_packet(self, now):
+        """Engine settings, re-sent every minute in case the MCU was reset."""
+        e = self.cfg['engine']
+        if self.engine_on():
+            key = (bool(e['gray']), int(e['fade_in']), int(e['fade_out']), int(e['slot_us']))
+        else:                                         # classic look: no grayscale, no fades
+            key = (False, 0, 0, int(e['slot_us']))
+        if key == self.fx_sent and now - self.fx_time < 60:
+            return b''
+        self.fx_sent, self.fx_time = key, now
+        return protocol.fx(*key)
+
     # ------------------------------------------------------------ I/O
     def poll_replies(self):
         for cmd, payload in self.parser.feed(self.t.read() or b''):
@@ -410,6 +510,12 @@ class ClockApp(object):
 
     def tick(self):
         now = self.now()
+        engine = self.engine_on()
+        if engine != self.engine_was:                 # engine appeared / went away: resend everything
+            self.engine_was = engine
+            self.sent_frame = self.fx_sent = None
+            self.pending_fx = None
+            self.screen = None                        # and bring the screen in with a transition
         self.timers.update(now)
         self.schedule(now)
         frame = self.render(now).to_bytes()
@@ -431,9 +537,15 @@ class ClockApp(object):
         if level != self.level:
             out += protocol.brightness(level)
             self.level = level
-        if frame != self.last_frame or now - self.last_send > 1.0:
+        self.last_frame = frame                       # what the web preview shows
+        engine = self.engine_was
+        if self.mcu_fw() >= protocol.ENGINE_FW:
+            out += self.fx_packet(now)
+        if engine:
+            out += self.engine_packets(now, frame)
+        elif frame != self.sent_frame or now - self.last_send > 1.0:
             out += protocol.frame(frame)
-            self.last_frame = frame
+            self.sent_frame = frame
             self.last_send = now
         ping_every = 2 if self.cfg['brightness']['ldr']['enabled'] else 5
         if now - self.last_ping > ping_every:      # LDR value + MCU health for the web UI
@@ -448,9 +560,10 @@ class ClockApp(object):
             ip = wlan_ip()
             if ip:
                 self.queue.append(ip)
-        period = 1.0 / self.cfg['fps']
         start = time.time()
         while duration is None or time.time() - start < duration:
-            t0 = time.time()
             self.tick()
-            time.sleep(max(0.0, period - (time.time() - t0)))
+            # wake on the frame grid so a new second reaches the panel right on time
+            fps = self.loop_fps()
+            t = time.time()
+            time.sleep(max(0.0, (math.floor(t * fps) + 1) / fps - t + 0.002))

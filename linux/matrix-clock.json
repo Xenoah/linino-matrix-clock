@@ -25,6 +25,12 @@
     "night_to": "07:00",
     "ldr": {"enabled": false, "dark": 80, "bright": 700}
   },
+  "engine": {
+    "mode": "auto",
+    "gray": true,
+    "fade_in": 40,
+    "fade_out": 160
+  },
   "ntp_check": {
     "enabled": true,
     "interval": 600,

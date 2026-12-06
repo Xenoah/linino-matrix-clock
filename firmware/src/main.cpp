@@ -1,14 +1,25 @@
 // Linino Matrix Clock - ATmega32u4 firmware
 //
-// The MCU is a fast, dumb display engine: Linux (AR9331) renders every frame
-// and streams it over Serial1 (/dev/ttyATH0). The same protocol is accepted on
-// the USB CDC port, so the display can be driven straight from a PC.
-// If no frame arrives for FALLBACK_MS the MCU shows its own clock (time kept
+// Linux (AR9331) decides WHAT to show and streams it over Serial1
+// (/dev/ttyATH0); the same protocol is accepted on the USB CDC port, so the
+// display can be driven straight from a PC.
+//
+// Since v3 the MCU is also a small rendering engine:
+//  * 8-level grayscale: three bit planes are shown for 1:2:4 time slots
+//    (a timer interrupt swaps them ~140 times a second). The MAX7219 itself is
+//    one-bit; the eye averages the planes into levels.
+//  * every pixel fades in / out at a set rate (soft blinking colon, afterglow)
+//  * screen transitions and digit rolls are animated here at the plane rate
+//    (~140 fps) with sub-pixel motion
+//  * smooth scrolling: Linux sends a window of text columns plus a speed and
+//    the MCU moves it with sub-pixel precision between updates
+// If nothing arrives for FALLBACK_MS the MCU shows its own clock (time kept
 // from the last TIME sync) so the display never freezes.
 //
 // Packet: A5 5A <cmd> <len> <payload...> <crc8(cmd,len,payload)>
 #include <Arduino.h>
 #include <SPI.h>
+#include <avr/interrupt.h>
 #include <avr/pgmspace.h>
 
 #ifndef MC_MODULES
@@ -39,60 +50,82 @@
 #define MC_REV_ROWS 0
 #endif
 
-#define FW_VERSION 2
+#define FW_VERSION 3
 #define WIDTH (MC_MODULES * 8)
+#define NPIX (WIDTH * 8)
 #define FALLBACK_MS 3000UL
+#define SCROLL_MAX 64      // columns in a scroll window
+
+#if NPIX / 2 > 255
+#error "MC_MODULES > 7: a grayscale frame no longer fits in one packet"
+#endif
 
 enum {
-  CMD_FRAME = 0x01,   // payload: WIDTH bytes, one per column (bit0 = top row)
-  CMD_BRIGHT = 0x02,  // payload: 1 byte 0..15
-  CMD_TIME = 0x03,    // payload: uint32 LE seconds since local midnight
+  CMD_FRAME = 0x01,   // WIDTH bytes, one per column (bit0 = top row); shown as full on / off
+  CMD_BRIGHT = 0x02,  // 1 byte 0..15
+  CMD_TIME = 0x03,    // uint32 LE seconds since local midnight
   CMD_PING = 0x04,    // reply CMD_STATUS
-  CMD_TEST = 0x05,    // payload: 1 byte pattern id
-  CMD_POWER = 0x06,   // payload: 1 byte 0=off 1=on
-  CMD_BUZZ = 0x07,    // payload: uint16 LE frequency Hz (0 = silence), uint16 LE duration ms
+  CMD_TEST = 0x05,    // 1 byte pattern id (0 module order, 1 all on, 2 checker, 3 gray ramp)
+  CMD_POWER = 0x06,   // 1 byte 0=off 1=on
+  CMD_BUZZ = 0x07,    // uint16 LE frequency Hz (0 = silence), uint16 LE duration ms
+  CMD_GRAY = 0x08,    // NPIX/2 bytes: 4 bits per pixel, column x -> bytes 4x..4x+3, low nibble = even row
+  CMD_FX = 0x09,      // u8 grayscale on, u16 fade-in ms, u16 fade-out ms, u16 base slot us
+  CMD_TRANS = 0x0A,   // u8 effect, u16 ms, u8 row mask, [MC_MODULES bytes column mask]
+                      //   animate from what is on the panel now to the content that follows
+  CMD_SCROLL = 0x0B,  // i16 speed (px/s * 16), u16 offset (1/256 px), up to SCROLL_MAX columns
+                      //   screen column x shows window column x + offset/256 + speed * t
   CMD_STATUS = 0x84,
 };
 
-// ------------------------------------------------------------------ display
-static uint8_t fb[WIDTH];
-static uint8_t brightness = 4;
-// MAX7219 bus. Default: hardware SPI (DIN -> MOSI, CLK -> SCK). Define both
-// MC_DIN_PIN and MC_CLK_PIN to bit-bang on any pins instead (e.g. D11/D13 on
-// an Uno-style expansion board, where those are not the 32u4's SPI pins).
+enum { FX_NONE, FX_FADE, FX_SLIDE_UP, FX_SLIDE_DOWN, FX_PUSH_LEFT, FX_DISSOLVE, FX_SCAN,
+       FX_GRAVITY, FX_CRT, FX_CURTAIN, FX_COUNT };
+
+// ------------------------------------------------------------------ MAX7219 bus
+// Default: hardware SPI (DIN -> MOSI, CLK -> SCK). Define both MC_DIN_PIN and
+// MC_CLK_PIN to bit-bang on any pins instead (e.g. D11/D13 on an Uno-style
+// expansion board, where those are not the 32u4's SPI pins).
 #if defined(MC_DIN_PIN) && defined(MC_CLK_PIN)
-#define MC_SOFT_SPI 1
-static volatile uint8_t *dinOut, *clkOut;
-static uint8_t dinMask, clkMask;
+static volatile uint8_t *dinPin, *clkPin, *csPin;
+static uint8_t dinMask, clkMask, csMask;
+static uint8_t dinHigh = 0;
 
 static void busBegin() {
   pinMode(MC_DIN_PIN, OUTPUT);
   pinMode(MC_CLK_PIN, OUTPUT);
+  digitalWrite(MC_DIN_PIN, LOW);
   digitalWrite(MC_CLK_PIN, LOW);
-  dinOut = portOutputRegister(digitalPinToPort(MC_DIN_PIN));
-  clkOut = portOutputRegister(digitalPinToPort(MC_CLK_PIN));
+  // writing a 1 to PINx toggles the pin in one instruction: atomic, so the
+  // USB / tone interrupts that touch the same ports are never disturbed
+  dinPin = portInputRegister(digitalPinToPort(MC_DIN_PIN));
+  clkPin = portInputRegister(digitalPinToPort(MC_CLK_PIN));
   dinMask = digitalPinToBitMask(MC_DIN_PIN);
   clkMask = digitalPinToBitMask(MC_CLK_PIN);
+  csPin = portInputRegister(digitalPinToPort(MC_CS_PIN));
+  csMask = digitalPinToBitMask(MC_CS_PIN);
 }
-static inline void busStart() { digitalWrite(MC_CS_PIN, LOW); }
-static inline void busEnd() { digitalWrite(MC_CS_PIN, HIGH); }
-// ~1 MHz with direct port writes; interrupts stay on so Serial1 keeps receiving
-static void busByte(uint8_t b) {
-  for (uint8_t i = 0; i < 8; i++) {
-    uint8_t sreg = SREG;
-    cli();
-    if (b & 0x80) *dinOut |= dinMask; else *dinOut &= ~dinMask;
-    SREG = sreg;
-    b <<= 1;
-    sreg = SREG;
-    cli();
-    *clkOut |= clkMask;   // MAX7219 samples DIN on the rising edge
-    *clkOut &= ~clkMask;
-    SREG = sreg;
+// CS idles high (set in setup); every toggle is a single atomic PINx write
+static inline void busStart() { *csPin = csMask; }
+static inline void busEnd() { *csPin = csMask; }
+// ~1.5 MHz; interrupts stay on so Serial1 keeps receiving
+static void busBytes(const uint8_t *b, uint8_t n) {
+  volatile uint8_t *dp = dinPin, *cp = clkPin;
+  const uint8_t dm = dinMask, cm = clkMask;
+  uint8_t hi = dinHigh;
+  while (n--) {
+    uint8_t v = *b++;
+    for (uint8_t i = 0; i < 8; i++) {
+      uint8_t bit = v >> 7;
+      if (bit != hi) { *dp = dm; hi = bit; }
+      v <<= 1;
+      *cp = cm;          // rising edge: the MAX7219 samples DIN
+      __asm__ __volatile__("nop\n\tnop\n\t");
+      *cp = cm;
+    }
   }
+  dinHigh = hi;
 }
+static void busByte(uint8_t b) { busBytes(&b, 1); }
 #else
-#define MC_SOFT_SPI 0
 #ifndef MC_SPI_HZ
 #define MC_SPI_HZ 1000000UL
 #endif
@@ -101,6 +134,7 @@ static void busBegin() { SPI.begin(); }
 static inline void busStart() { SPI.beginTransaction(spiCfg); digitalWrite(MC_CS_PIN, LOW); }
 static inline void busEnd() { digitalWrite(MC_CS_PIN, HIGH); SPI.endTransaction(); }
 static inline void busByte(uint8_t b) { SPI.transfer(b); }
+static void busBytes(const uint8_t *b, uint8_t n) { while (n--) SPI.transfer(*b++); }
 #endif
 
 static void maxWriteAll(uint8_t reg, uint8_t val) {
@@ -112,41 +146,397 @@ static void maxWriteAll(uint8_t reg, uint8_t val) {
   busEnd();
 }
 
+static volatile uint8_t brightness = 4;
+static volatile uint8_t powerOn = 1;
+
 static void maxInit() {
   maxWriteAll(0x0F, 0);           // display test off
   maxWriteAll(0x09, 0);           // no BCD decode
   maxWriteAll(0x0B, 7);           // scan all 8 digits
   maxWriteAll(0x0A, brightness);  // intensity
-  maxWriteAll(0x0C, 1);           // normal operation
+  maxWriteAll(0x0C, powerOn);     // normal operation / shutdown
 }
 
-// Byte for MAX7219 register `reg` (0..7) of logical module `m` (0 = leftmost)
-static uint8_t moduleByte(uint8_t m, uint8_t reg) {
-  uint8_t out = 0;
-  const uint8_t *col = fb + m * 8;
-#if MC_DIG_ROWS
-  uint8_t row = MC_REV_ROWS ? 7 - reg : reg;
-  for (uint8_t c = 0; c < 8; c++)
-    if (col[c] & (1 << row)) out |= 1 << (MC_REV_COLS ? c : 7 - c);
-#else
-  uint8_t c = MC_REV_COLS ? 7 - reg : reg;
-  uint8_t v = col[c];
-  for (uint8_t r = 0; r < 8; r++)
-    if (v & (1 << r)) out |= 1 << (MC_REV_ROWS ? 7 - r : r);
-#endif
-  return out;
-}
+// ------------------------------------------------------------------ bit planes
+// planes[buffer][plane][digit register][chain position]; chain position 0 is next to DIN.
+// The ISR shows planes[front] while loop() builds the other buffer.
+static uint8_t planes[2][3][8][MC_MODULES];
+static uint8_t latched[8][MC_MODULES];          // what each MAX7219 register holds now
+static volatile uint8_t front = 0;
+static volatile uint8_t backReady = 0;
+static volatile uint8_t ctlPending = 0;         // CTL_* requests for the ISR (it owns the bus)
+static volatile uint16_t slotTicks = 250;       // base slot in 4 us timer ticks
+enum { CTL_INIT = 1, CTL_BRIGHT = 2, CTL_POWER = 4 };
 
-static void show() {
+// one display cycle = 7 base slots: plane 2 is split in two halves so the
+// brightest plane comes back twice per cycle (less flicker than 1-2-4 in a row)
+static const uint8_t SLOT_PLANE[4] = {2, 0, 2, 1};
+static const uint8_t SLOT_LEN[4] = {2, 1, 2, 2};
+
+static void writePlane(const uint8_t (*pl)[MC_MODULES], bool force) {
   for (uint8_t reg = 0; reg < 8; reg++) {
-    busStart();
+    if (!force && memcmp(pl[reg], latched[reg], MC_MODULES) == 0) continue;
     // the first word shifted out ends up in the module farthest from DIN
-    for (int8_t chain = MC_MODULES - 1; chain >= 0; chain--) {
-      uint8_t m = MC_DIN_ON_RIGHT ? (MC_MODULES - 1 - chain) : chain;
-      busByte(reg + 1);
-      busByte(moduleByte(m, reg));
+    uint8_t words[2 * MC_MODULES];
+    for (uint8_t i = 0; i < MC_MODULES; i++) {
+      words[2 * i] = reg + 1;
+      words[2 * i + 1] = pl[reg][MC_MODULES - 1 - i];
     }
+    busStart();
+    busBytes(words, sizeof(words));
     busEnd();
+    memcpy(latched[reg], pl[reg], MC_MODULES);
+  }
+}
+
+// Nested interrupts on: Serial1 at 250 kbaud must never wait for a plane write.
+ISR(TIMER1_COMPA_vect, ISR_NOBLOCK) {
+  static volatile uint8_t busy = 0;
+  static uint8_t slot = 0;
+  if (busy) return;
+  busy = 1;
+  slot = (slot + 1) & 3;
+  OCR1A = slotTicks * SLOT_LEN[slot] - 1;
+  if (slot == 0 && backReady) { front ^= 1; backReady = 0; }
+  uint8_t sreg = SREG;
+  cli();
+  uint8_t ctl = ctlPending;
+  ctlPending = 0;
+  SREG = sreg;
+  if (ctl & CTL_INIT) maxInit();
+  else {
+    if (ctl & CTL_BRIGHT) maxWriteAll(0x0A, brightness);
+    if (ctl & CTL_POWER) maxWriteAll(0x0C, powerOn);
+  }
+  writePlane(planes[front][SLOT_PLANE[slot]], ctl & CTL_INIT);
+  busy = 0;
+}
+
+static void request(uint8_t ctl) {
+  uint8_t sreg = SREG;
+  cli();
+  ctlPending |= ctl;
+  SREG = sreg;
+}
+
+static void timerBegin() {
+  TCCR1A = 0;
+  TCCR1B = _BV(WGM12) | _BV(CS11) | _BV(CS10);   // CTC, clk/64 = 4 us per tick
+  TCNT1 = 0;
+  OCR1A = slotTicks - 1;
+  TIMSK1 = _BV(OCIE1A);
+}
+
+// ------------------------------------------------------------------ engine state
+static uint8_t content[NPIX / 2];   // static picture, 4 bits per pixel
+static uint8_t from[NPIX];          // panel snapshot when the running transition started
+static uint8_t cur[NPIX];           // what is shown, 0..255, after fading
+static uint8_t scr[SCROLL_MAX];     // scroll window, one bit per pixel
+static uint8_t scrN = 0;
+static int16_t scrSpeed = 0;        // px/s * 16
+static uint16_t scrOffset = 0;      // 1/256 px
+static unsigned long scrT0 = 0;
+static bool scrolling = false;
+static int16_t scrBase = 0;         // per frame: window column under screen column 0 ...
+static uint8_t scrFrac = 0;         // ... and the sub-pixel part
+
+static bool gray = true;
+static uint16_t riseMs = 40, fallMs = 160;
+
+static uint8_t fxId = FX_NONE;
+static uint16_t fxMs = 0;
+static unsigned long fxT0 = 0;
+static uint8_t fxRows = 0xFF;
+static uint8_t fxCols[MC_MODULES];
+static uint16_t fxP = 0, fxE = 0;   // per frame: progress and eased progress, 0..256
+
+// brightness 0..255 (perceptual) -> display level 0..7 (duty k/7), gamma 2.2:
+// level k from 255 * ((k - 0.5) / 7) ^ (1 / 2.2) = 77, 127, 160, 186, 209, 229, 247
+static const uint8_t LEVEL[256] PROGMEM = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2,
+  2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+  3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4,
+  4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+  5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7};
+
+static inline uint8_t lerp8(uint8_t a, uint8_t b, uint16_t f) {   // f = 0..256
+  return a + (int16_t)(((int16_t)b - a) * (int16_t)f >> 8);
+}
+
+static inline uint8_t clamp8(int16_t v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+static uint16_t ease(uint16_t p) {    // ease-in-out on 0..256
+  if (p < 128) return (uint32_t)p * p / 128;
+  uint16_t q = 256 - p;
+  return 256 - (uint32_t)q * q / 128;
+}
+
+// a fixed shuffle of 0..255: per-pixel / per-column random delays without any math
+static const uint8_t SHUFFLE[256] PROGMEM = {
+  106, 178, 186, 37, 32, 2, 254, 154, 115, 243, 83, 27, 248, 25, 218, 122, 91, 216, 123, 105, 184, 173, 64, 200, 255, 66, 28, 219, 44, 59, 49, 247,
+  99, 240, 85, 96, 227, 41, 94, 251, 190, 60, 100, 81, 82, 112, 67, 168, 188, 4, 198, 39, 181, 77, 214, 239, 231, 152, 97, 3, 225, 120, 86, 176,
+  217, 203, 8, 197, 7, 241, 234, 13, 213, 187, 245, 224, 71, 58, 6, 156, 65, 193, 40, 196, 207, 47, 68, 159, 167, 0, 229, 128, 175, 75, 177, 1,
+  139, 84, 103, 102, 238, 145, 157, 133, 199, 153, 45, 53, 135, 183, 124, 110, 130, 104, 150, 113, 35, 70, 51, 226, 21, 191, 151, 237, 117, 132, 50, 179,
+  33, 169, 55, 206, 172, 29, 43, 90, 118, 5, 88, 98, 72, 170, 79, 192, 194, 121, 69, 233, 235, 195, 202, 189, 89, 162, 185, 201, 215, 19, 10, 164,
+  125, 253, 171, 42, 212, 131, 209, 249, 155, 73, 114, 87, 126, 134, 180, 221, 20, 62, 204, 63, 76, 92, 116, 220, 119, 80, 109, 136, 205, 127, 52, 158,
+  222, 228, 16, 182, 140, 246, 95, 48, 163, 208, 148, 26, 46, 174, 143, 78, 146, 30, 138, 36, 236, 74, 34, 142, 11, 56, 250, 252, 223, 147, 230, 244,
+  160, 161, 57, 31, 144, 211, 15, 108, 141, 23, 61, 17, 107, 111, 22, 9, 54, 129, 232, 14, 149, 93, 24, 137, 210, 18, 12, 166, 101, 38, 242, 165};
+static inline uint8_t hash8(uint16_t i) { return pgm_read_byte(&SHUFFLE[(uint8_t)(i ^ (i >> 8))]); }
+
+static void putColumn(uint8_t x, uint8_t bits) {
+  uint8_t *c = content + x * 4;
+  for (uint8_t j = 0; j < 4; j++) {
+    c[j] = ((bits & 1) ? 0x0F : 0) | ((bits & 2) ? 0xF0 : 0);
+    bits >>= 2;
+  }
+}
+
+static inline __attribute__((always_inline)) bool scrBit(int16_t u, uint8_t y) {
+  return u >= 0 && u < scrN && (scr[u] >> y & 1);
+}
+
+// the incoming picture (static or scrolling), 0..255; 0 outside the panel
+static inline __attribute__((always_inline)) uint8_t live(int16_t x, int8_t y) {
+  if (x < 0 || x >= WIDTH || y < 0 || y > 7) return 0;
+  if (!scrolling) {
+    uint8_t v = content[x * 4 + (y >> 1)];
+    return ((y & 1) ? v >> 4 : v & 0x0F) * 17;
+  }
+  int16_t u = x + scrBase;
+  uint16_t a = scrBit(u, y) ? 256 - scrFrac : 0, b = scrBit(u + 1, y) ? scrFrac : 0;
+  uint16_t s = a + b;
+  return s > 255 ? 255 : s;
+}
+
+static inline __attribute__((always_inline)) uint8_t old(int16_t x, int8_t y) {
+  return (x < 0 || x >= WIDTH || y < 0 || y > 7 || !(fxRows >> y & 1)) ? 0 : from[x * 8 + y];
+}
+static inline __attribute__((always_inline)) uint8_t neu(int16_t x, int8_t y) {
+  return (y >= 0 && y <= 7 && !(fxRows >> y & 1)) ? 0 : live(x, y);
+}
+
+// Per-frame values of the running transition (so the per-pixel work stays cheap)
+static int16_t fxA, fxB;
+static bool fxSecond;
+static int16_t fxRow[8];
+
+static void fxPrepare() {
+  const uint16_t p = fxP, e = fxE;
+  switch (fxId) {
+    case FX_SLIDE_UP:
+    case FX_SLIDE_DOWN:
+      fxA = e * 8;                                           // rows moved, 1/256 row
+      break;
+    case FX_PUSH_LEFT:
+      fxA = (uint32_t)e * WIDTH;                             // columns moved, 1/256 column
+      break;
+    case FX_SCAN:
+      fxA = (int16_t)((uint32_t)e * (WIDTH + 8)) - 4 * 256;  // bar position, 1/256 column
+      break;
+    case FX_CRT: {
+      fxSecond = p >= 128;
+      uint16_t q = fxSecond ? (256 - p) * 2 : p * 2;         // 0 = full picture, 256 = dot
+      fxA = q < 154 ? 256 - (uint32_t)q * 256 / 154 : 0;     // vertical scale
+      if (fxA > 51) {                                        // squashed picture: source row per row
+        uint16_t inv = 65536UL / fxA;
+        for (uint8_t y = 0; y < 8; y++) fxRow[y] = 896 + (int16_t)(((int32_t)(y * 256 - 896) * inv) >> 8);
+      } else {
+        fxA = 0;                                             // a bright line ...
+      }
+      fxB = q < 154 ? WIDTH * 128 : (uint32_t)(256 - q) * (WIDTH * 128) / 102;   // ... of this half width
+      if (fxB < 128) fxB = 128;
+      break;
+    }
+    case FX_CURTAIN: {
+      int16_t c = (WIDTH - 1) * 128;
+      fxSecond = p >= 128;
+      fxA = fxSecond ? (int16_t)((uint32_t)ease((p - 128) * 2) * (c + 256) / 256)       // opening radius
+                     : (int16_t)((uint32_t)ease(p * 2) * (c + 512) / 256) - 256;      // closing reach
+      break;
+    }
+  }
+}
+
+// column x part way through the running transition -> o[0..7]
+static void effectColumn(uint8_t x, uint8_t *o) {
+  const uint16_t p = fxP, e = fxE;
+  switch (fxId) {
+    case FX_FADE:
+      for (uint8_t y = 0; y < 8; y++) o[y] = lerp8(old(x, y), neu(x, y), e);
+      return;
+    case FX_SLIDE_UP:           // old pushed up and out by the new one rising from below
+      for (uint8_t y = 0; y < 8; y++) {
+        uint16_t s = y * 256 + fxA;
+        int8_t k = s >> 8;
+        uint8_t a = k < 8 ? old(x, k) : neu(x, k - 8);
+        uint8_t b = k + 1 < 8 ? old(x, k + 1) : neu(x, k - 7);
+        o[y] = lerp8(a, b, s & 255);
+      }
+      return;
+    case FX_SLIDE_DOWN:
+      for (uint8_t y = 0; y < 8; y++) {
+        int16_t s = y * 256 - fxA;
+        int8_t k = s >> 8;      // floor
+        uint8_t a = k >= 0 ? old(x, k) : neu(x, k + 8);
+        uint8_t b = k + 1 >= 0 ? old(x, k + 1) : neu(x, k + 9);
+        o[y] = lerp8(a, b, s & 255);
+      }
+      return;
+    case FX_PUSH_LEFT: {        // both screens move left together
+      uint16_t s = x * 256 + fxA;
+      int16_t k = s >> 8;
+      for (uint8_t y = 0; y < 8; y++) {
+        uint8_t a = k < WIDTH ? old(k, y) : neu(k - WIDTH, y);
+        uint8_t b = k + 1 < WIDTH ? old(k + 1, y) : neu(k + 1 - WIDTH, y);
+        o[y] = lerp8(a, b, s & 255);
+      }
+      return;
+    }
+    case FX_DISSOLVE:           // every pixel cross-fades in its own short window, with a glint
+      for (uint8_t y = 0; y < 8; y++) {
+        uint8_t h = hash8(x * 8 + y);
+        int16_t t = (int16_t)p * 4 - h * 3;
+        uint16_t f = t < 0 ? 0 : t > 256 ? 256 : t;
+        uint8_t v = lerp8(old(x, y), neu(x, y), f);
+        if (f > 0 && f < 256) {
+          int16_t g = 150 - ((abs((int16_t)f - 128) * 150) >> 7);
+          if (g > v) v = g;
+        }
+        o[y] = v;
+      }
+      return;
+    case FX_SCAN: {             // a bright bar with a glowing tail sweeps left to right
+      int16_t d = x * 256 - fxA;
+      int16_t g = d < 0 ? 255 + (d >> 2) : 255 - d;
+      for (uint8_t y = 0; y < 8; y++) {
+        uint8_t base = d < 0 ? neu(x, y) : old(x, y);
+        o[y] = g > base ? clamp8(g) : base;
+      }
+      return;
+    }
+    case FX_GRAVITY: {          // old columns fall off one after another, new ones drop in
+      uint8_t st = hash8(x * 37 + 5);
+      int16_t t = (int16_t)(((int32_t)p - (st * 90 >> 8)) * 395 >> 8);   // (p - delay) / 0.65
+      if (t < 0) t = 0;
+      if (t > 256) t = 256;
+      if (t < 128) {
+        uint16_t s = t * 2;
+        int16_t fall = (uint32_t)s * s * 9 >> 8;
+        for (uint8_t y = 0; y < 8; y++) {
+          int16_t pos = y * 256 - fall;
+          int8_t k = pos >> 8;
+          o[y] = lerp8(old(x, k), old(x, k + 1), pos & 255);
+        }
+      } else {
+        uint16_t s = (t - 128) * 2;
+        uint16_t off = (65536UL - (uint32_t)s * s) >> 5;    // 8 rows -> 0
+        for (uint8_t y = 0; y < 8; y++) {
+          uint16_t pos = y * 256 + off;
+          int8_t k = pos >> 8;
+          o[y] = lerp8(k < 8 ? neu(x, k) : 0, k + 1 < 8 ? neu(x, k + 1) : 0, pos & 255);
+        }
+      }
+      return;
+    }
+    case FX_CRT:                // old TV: collapse to a line, then to a dot, and open up again
+      if (fxA) {
+        for (uint8_t y = 0; y < 8; y++) {
+          int16_t r = fxRow[y];
+          if (r < -255 || r >= 8 * 256) { o[y] = 0; continue; }
+          int8_t k = r >> 8;
+          uint8_t a = fxSecond ? neu(x, k) : old(x, k), b = fxSecond ? neu(x, k + 1) : old(x, k + 1);
+          uint8_t v = lerp8(a, b, r & 255);
+          o[y] = v ? clamp8(v + ((256 - fxA) >> 1)) : 0;   // brighter as it squashes
+        }
+      } else {
+        int16_t d = abs(x * 256 - (WIDTH - 1) * 128);
+        uint8_t line = d <= fxB ? 255 : clamp8(255 - (d - fxB));
+        for (uint8_t y = 0; y < 8; y++) o[y] = (y == 3 || y == 4) ? line : (y == 2 || y == 5) ? line / 5 : 0;
+      }
+      return;
+    case FX_CURTAIN: {          // lit edges close from both sides, then open on the new screen
+      int16_t d = fxSecond ? abs(x * 256 - (WIDTH - 1) * 128) : min(x, WIDTH - 1 - x) * 256;
+      int16_t g = 255 - abs(d - fxA) * 4 / 3;
+      for (uint8_t y = 0; y < 8; y++) {
+        uint8_t base = fxSecond ? (d < fxA ? neu(x, y) : 0) : (d < fxA ? 0 : old(x, y));
+        o[y] = g > base ? clamp8(g) : base;
+      }
+      return;
+    }
+  }
+  for (uint8_t y = 0; y < 8; y++) o[y] = live(x, y);
+}
+
+static uint16_t fps = 0;
+static uint16_t renderUs = 0, renderPeak = 0;   // longest frame render in the last second
+static unsigned long lastRender = 0;
+
+// One engine frame: content -> transition -> fade -> bit planes (back buffer).
+static void renderFrame(unsigned long now) {
+  uint16_t dt = now - lastRender;
+  lastRender = now;
+  if (dt > 100) dt = 100;
+  if (scrolling) {
+    unsigned long el = now - scrT0;
+    if (el > 30000UL) el = 30000UL;
+    int32_t pos = scrOffset + (int32_t)scrSpeed * (int32_t)el * 2 / 125;   // speed/16 px/s -> 1/256 px
+    scrBase = pos >> 8;
+    scrFrac = pos & 255;
+  }
+  if (fxId != FX_NONE) {
+    unsigned long el = now - fxT0;
+    if (el >= fxMs) fxId = FX_NONE;
+    else { fxP = el * 256UL / fxMs; fxE = ease(fxP); fxPrepare(); }
+  }
+  uint16_t up = riseMs ? 255UL * dt / riseMs : 255, down = fallMs ? 255UL * dt / fallMs : 255;
+  if (!up) up = 1;
+  if (!down) down = 1;
+
+  uint8_t (*pl)[8][MC_MODULES] = planes[front ^ 1];
+  memset(pl, 0, sizeof(planes[0]));
+  uint8_t *c = cur;
+  uint8_t col[8];
+  for (uint8_t x = 0; x < WIDTH; x++) {
+    uint8_t m = x >> 3, cx = x & 7;
+    uint8_t chain = MC_DIN_ON_RIGHT ? (MC_MODULES - 1 - m) : m;
+    if (fxId != FX_NONE && (fxCols[m] >> cx & 1)) effectColumn(x, col);
+    else if (!scrolling) {
+      const uint8_t *n = content + x * 4;
+      for (uint8_t j = 0; j < 4; j++) {
+        col[2 * j] = (n[j] & 0x0F) * 17;
+        col[2 * j + 1] = (n[j] >> 4) * 17;
+      }
+    } else {                                   // scrolling: blend two window columns
+      int16_t u = x + scrBase;
+      uint8_t ca = (u >= 0 && u < scrN) ? scr[u] : 0, cb = (u + 1 >= 0 && u + 1 < scrN) ? scr[u + 1] : 0;
+      uint16_t wa = 256 - scrFrac, wb = scrFrac;
+      for (uint8_t y = 0; y < 8; y++) {
+        uint16_t v = ((ca & 1) ? wa : 0) + ((cb & 1) ? wb : 0);
+        col[y] = v > 255 ? 255 : v;
+        ca >>= 1;
+        cb >>= 1;
+      }
+    }
+    for (uint8_t y = 0; y < 8; y++, c++) {
+      uint8_t t = col[y];
+      uint8_t v = *c;
+      if (t > v) v = ((uint16_t)(t - v) > up) ? v + up : t;
+      else if (t < v) v = ((uint16_t)(v - t) > down) ? v - down : t;
+      *c = v;
+      uint8_t lv = gray ? pgm_read_byte(&LEVEL[v]) : (v >= 128 ? 7 : 0);
+      if (!lv) continue;
+#if MC_DIG_ROWS
+      uint8_t reg = MC_REV_ROWS ? 7 - y : y, bit = 1 << (MC_REV_COLS ? cx : 7 - cx);
+#else
+      uint8_t reg = MC_REV_COLS ? 7 - cx : cx, bit = 1 << (MC_REV_ROWS ? 7 - y : y);
+#endif
+      if (lv & 1) pl[0][reg][chain] |= bit;
+      if (lv & 2) pl[1][reg][chain] |= bit;
+      if (lv & 4) pl[2][reg][chain] |= bit;
+    }
   }
 }
 
@@ -164,16 +554,17 @@ static uint32_t timeBase = 0;       // seconds since midnight at timeSyncMs
 static unsigned long timeSyncMs = 0;
 
 static void drawDigit(uint8_t x, uint8_t d) {
-  for (uint8_t i = 0; i < 5 && x + i < WIDTH; i++) fb[x + i] = pgm_read_byte(&DIGITS[d][i]);
+  for (uint8_t i = 0; i < 5 && x + i < WIDTH; i++) putColumn(x + i, pgm_read_byte(&DIGITS[d][i]));
 }
 
 static void renderFallback(unsigned long now) {
-  memset(fb, 0, sizeof(fb));
+  memset(content, 0, sizeof(content));
+  scrolling = false;
   if (!timeKnown) {
-    // "waiting for Linux" scanner
+    // "waiting for Linux" scanner (the fade turns it into a comet)
     uint8_t pos = (now / 60) % (2 * WIDTH - 2);
     if (pos >= WIDTH) pos = 2 * WIDTH - 2 - pos;
-    fb[pos] = 0x18;
+    putColumn(pos, 0x18);
     return;
   }
   uint32_t s = (timeBase + (now - timeSyncMs) / 1000UL) % 86400UL;
@@ -181,20 +572,27 @@ static void renderFallback(unsigned long now) {
   // layout matches the Linux clock screen: [d][1][d][2][:][2][d][1][d], centred
   uint8_t x = (WIDTH - 27) / 2;
   drawDigit(x, h / 10); drawDigit(x + 6, h % 10);
-  if ((now - timeSyncMs) % 1000 < 500) fb[x + 13] = 0x14;  // colon
+  if ((now - timeSyncMs) % 1000 < 500) putColumn(x + 13, 0x14);  // colon
   drawDigit(x + 16, m / 10); drawDigit(x + 22, m % 10);
   uint8_t bar = (uint8_t)((s % 60) * WIDTH / 60);
-  for (uint8_t i = 0; i < bar; i++) fb[i] |= 0x80;          // seconds bar on the bottom row
+  for (uint8_t i = 0; i < bar; i++) content[i * 4 + 3] |= 0xF0;   // seconds bar on the bottom row
 }
 
 static void testPattern(uint8_t id) {
-  memset(fb, 0, sizeof(fb));
+  memset(content, 0, sizeof(content));
+  scrolling = false;
+  fxId = FX_NONE;
   if (id == 0) {          // module numbers 1 2 3 4 from the left (mirroring shows up in the digits)
     for (uint8_t m = 0; m < MC_MODULES; m++) drawDigit(m * 8 + 2, (m + 1) % 10);
   } else if (id == 1) {   // all on
-    memset(fb, 0xFF, sizeof(fb));
-  } else {                // checkerboard
-    for (uint8_t x = 0; x < WIDTH; x++) fb[x] = (x & 1) ? 0xAA : 0x55;
+    memset(content, 0xFF, sizeof(content));
+  } else if (id == 2) {   // checkerboard
+    for (uint8_t x = 0; x < WIDTH; x++) putColumn(x, (x & 1) ? 0xAA : 0x55);
+  } else {                // gray ramp: dark on the left, full on the right
+    for (uint8_t x = 0; x < WIDTH; x++) {
+      uint8_t n = x * 16 / WIDTH;
+      memset(content + x * 4, n | n << 4, 4);
+    }
   }
 }
 
@@ -211,42 +609,94 @@ static uint32_t framesRx = 0;
 static uint16_t crcErrors = 0;
 static bool testActive = false;
 
+#define PBUF (NPIX / 2 > 4 + SCROLL_MAX ? NPIX / 2 : 4 + SCROLL_MAX)
 struct Parser {
   Stream *io;
   uint8_t state, cmd, len, idx, crc;
-  uint8_t buf[WIDTH > 8 ? WIDTH : 8];
+  uint8_t buf[PBUF];
 };
 
 static void sendStatus(Stream *io) {
   uint16_t ldr = analogRead(MC_LDR_PIN);
   uint32_t up = millis() / 1000;
-  uint8_t p[12] = {FW_VERSION, MC_MODULES, (uint8_t)ldr, (uint8_t)(ldr >> 8),
+  uint8_t p[17] = {FW_VERSION, MC_MODULES, (uint8_t)ldr, (uint8_t)(ldr >> 8),
                    (uint8_t)framesRx, (uint8_t)(framesRx >> 8), (uint8_t)(framesRx >> 16), (uint8_t)(framesRx >> 24),
-                   (uint8_t)crcErrors, (uint8_t)(crcErrors >> 8), (uint8_t)up, (uint8_t)(up >> 8)};
+                   (uint8_t)crcErrors, (uint8_t)(crcErrors >> 8), (uint8_t)up, (uint8_t)(up >> 8),
+                   (uint8_t)fps, (uint8_t)(fps >> 8), gray, (uint8_t)renderUs, (uint8_t)(renderUs >> 8)};
   uint8_t crc = crc8(crc8(0, CMD_STATUS), sizeof(p));
   io->write(0xA5); io->write(0x5A); io->write(CMD_STATUS); io->write((uint8_t)sizeof(p));
   for (uint8_t i = 0; i < sizeof(p); i++) { io->write(p[i]); crc = crc8(crc, p[i]); }
   io->write(crc);
 }
 
+static void gotContent(unsigned long now) {
+  lastFrameMs = now;
+  framesRx++;
+  testActive = false;
+}
+
 static void handle(Parser &p) {
   unsigned long now = millis();
+  const uint8_t *b = p.buf;
   switch (p.cmd) {
     case CMD_FRAME:
       if (p.len == WIDTH) {
-        memcpy(fb, p.buf, WIDTH);
-        show();
-        lastFrameMs = now;
-        framesRx++;
-        testActive = false;
+        for (uint8_t x = 0; x < WIDTH; x++) putColumn(x, b[x]);
+        scrolling = false;
+        gotContent(now);
+      }
+      break;
+    case CMD_GRAY:
+      if (p.len == NPIX / 2) {
+        memcpy(content, b, NPIX / 2);
+        scrolling = false;
+        gotContent(now);
+      }
+      break;
+    case CMD_SCROLL:
+      if (p.len >= 4) {
+        scrSpeed = (int16_t)(b[0] | (b[1] << 8));
+        scrOffset = b[2] | (b[3] << 8);
+        scrN = p.len - 4;
+        memcpy(scr, b + 4, scrN);
+        scrT0 = now;
+        scrolling = true;
+        gotContent(now);
+      }
+      break;
+    case CMD_TRANS:
+      if (p.len >= 3) {
+        fxId = b[0] < FX_COUNT ? b[0] : FX_FADE;
+        fxMs = b[1] | (b[2] << 8);
+        fxRows = p.len >= 4 ? b[3] : 0xFF;
+        for (uint8_t m = 0; m < MC_MODULES; m++) fxCols[m] = p.len >= 4 + MC_MODULES ? b[4 + m] : 0xFF;
+        if (!fxMs) fxId = FX_NONE;
+        fxT0 = now;
+        fxP = fxE = 0;
+        memcpy(from, cur, NPIX);
+      }
+      break;
+    case CMD_FX:
+      if (p.len >= 5) {
+        gray = b[0];
+        riseMs = b[1] | (b[2] << 8);
+        fallMs = b[3] | (b[4] << 8);
+        if (p.len >= 7) {
+          uint16_t us = b[5] | (b[6] << 8);
+          us = constrain(us, 600, 4000) / 4;
+          uint8_t sreg = SREG;
+          cli();
+          slotTicks = us;
+          SREG = sreg;
+        }
       }
       break;
     case CMD_BRIGHT:
-      if (p.len == 1) { brightness = p.buf[0] & 0x0F; maxWriteAll(0x0A, brightness); }
+      if (p.len == 1) { brightness = b[0] & 0x0F; request(CTL_BRIGHT); }
       break;
     case CMD_TIME:
       if (p.len == 4) {
-        timeBase = (uint32_t)p.buf[0] | ((uint32_t)p.buf[1] << 8) | ((uint32_t)p.buf[2] << 16) | ((uint32_t)p.buf[3] << 24);
+        timeBase = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
         timeSyncMs = now;
         timeKnown = true;
       }
@@ -255,17 +705,16 @@ static void handle(Parser &p) {
       sendStatus(p.io);
       break;
     case CMD_TEST:
-      testPattern(p.len ? p.buf[0] : 0);
-      show();
+      testPattern(p.len ? b[0] : 0);
       lastFrameMs = now;
       testActive = true;
       break;
     case CMD_POWER:
-      if (p.len == 1) maxWriteAll(0x0C, p.buf[0] ? 1 : 0);
+      if (p.len == 1) { powerOn = b[0] ? 1 : 0; request(CTL_POWER); }
       break;
     case CMD_BUZZ:
       if (p.len == 4) {
-        uint16_t hz = p.buf[0] | (p.buf[1] << 8), ms = p.buf[2] | (p.buf[3] << 8);
+        uint16_t hz = b[0] | (b[1] << 8), ms = b[2] | (b[3] << 8);
         if (hz && ms) tone(MC_BUZZER_PIN, hz, ms); else noTone(MC_BUZZER_PIN);
       }
       break;
@@ -300,13 +749,13 @@ static Parser usbParser = {&Serial};
 
 // ------------------------------------------------------------------ main
 void setup() {
-  pinMode(MC_CS_PIN, OUTPUT);
   digitalWrite(MC_CS_PIN, HIGH);
+  pinMode(MC_CS_PIN, OUTPUT);
   busBegin();
   delay(50);  // let the MAX7219s finish their power-on reset
   maxInit();
-  memset(fb, 0, sizeof(fb));
-  show();
+  writePlane(planes[0][0], true);   // blank
+  timerBegin();
   Serial1.begin(MC_LINK_BAUD);
   Serial.begin(115200);
 }
@@ -319,14 +768,31 @@ void loop() {
   // MAX7219s can latch garbage on power glitches or noisy wiring - re-init and redraw often
   if (now - lastInitMs > 2000UL) {
     lastInitMs = now;
-    maxInit();
-    show();
+    request(CTL_INIT);
   }
 
   static unsigned long lastFallback = 0;
   if (!testActive && now - lastFrameMs > FALLBACK_MS && now - lastFallback > 50) {
     lastFallback = now;
     renderFallback(now);
-    show();
+  }
+
+  // one frame per display cycle: the ISR takes the back buffer at the start of a cycle
+  static uint16_t frames = 0;
+  static unsigned long fpsT = 0;
+  if (!backReady) {
+    unsigned long t0 = micros();
+    renderFrame(now);
+    backReady = 1;
+    frames++;
+    uint16_t us = micros() - t0;
+    if (us > renderPeak) renderPeak = us;
+  }
+  if (now - fpsT >= 1000) {
+    fps = frames;
+    renderUs = renderPeak;
+    renderPeak = 0;
+    frames = 0;
+    fpsT = now;
   }
 }

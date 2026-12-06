@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """Screen transitions for a W x 8 one-bit LED matrix.
 
+These run on Linux for firmware < v3. With the MCU rendering engine the same
+names are animated on the MCU instead (grayscale, sub-pixel, ~140 fps; see
+protocol.EFFECTS and firmware FX_*).
+
 Every effect is a pure function effect(old, new, p, w) -> list of W column
 bytes (bit0 = top row), where old is a frozen snapshot of the outgoing screen,
 new is the live incoming screen and p goes 0 -> 1 over the transition.
@@ -22,6 +26,21 @@ def ease_out(p):
 
 
 # ---------------------------------------------------------------- effects
+_BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+
+def fade(old, new, p, w):
+    """Cross-fade, approximated in one bit with an ordered dither."""
+    out = []
+    for x in range(w):
+        col = 0
+        for y in range(8):
+            src = new if (_BAYER4[(y & 3) * 4 + (x & 3)] + 0.5) / 16.0 < p else old
+            col |= src[x] & (1 << y)
+        out.append(col)
+    return out
+
+
 def slide_up(old, new, p, w):
     """The old screen is pushed up and out by the new one rising from below."""
     k = int(round(ease_in_out(p) * 8))
@@ -115,6 +134,7 @@ def curtain(old, new, p, w):
 
 
 EFFECTS = {
+    'fade': fade,
     'gravity': gravity,
     'crt': crt,
     'scan': scan,
